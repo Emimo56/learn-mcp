@@ -1,0 +1,61 @@
+# Step 00: Are You Ready? Readiness Check
+
+## Build instruction 2 — check your setup
+
+I'm starting the CCDV-F Bootcamp. Before we change anything, check my setup: run node --version, npm --version, git --version and npx wrangler --version, and tell me if any of them is missing, or if Node.js is older than version 24. Then tell me which of the bootcamp's skills (build-mcp-server, build-mcp-app, build-mcpb) you can use here and what each one is for, in one sentence each. Don't edit any files yet, and never commit or push.
+
+---
+
+## Build instruction 3 — record your results
+
+Create step-00-readiness-check/NOTES.md (leave README.md alone, because it belongs to the bootcamp). Add my tool versions from the last check, then a table with one row for each of the seven checks in step-00-readiness-check/README.md, with columns "Check", "Passed?" and "What I read". I'll tell you my answers for each row. Don't commit or push: I'll do that myself in GitHub Desktop.
+
+---
+
+# Step 01: Hello World — A Minimal Remote MCP Server on Cloudflare
+
+## Build instruction 1 — plan the server
+
+Use the build-mcp-server skill. I want a minimal remote MCP server in TypeScript, deployed to Cloudflare Workers over Streamable HTTP, with no auth yet. Serve /mcp with Cloudflare's stateless createMcpHandler (from agents/mcp/server) and MCP SDK v2, following the handler API docs linked in this step, not the deprecated McpAgent class. Create the handler once at module level, and give it a factory that builds a new McpServer and registers the tools on every request. Nothing about a request may be kept in module scope. Ask me any questions you need, then propose a plan and a file layout before writing code.
+
+---
+
+## Build instruction 2 — scaffold the project
+
+Scaffold the project in step-01-hello-world/: package.json, tsconfig, wrangler config and the server entry point. Name the Worker learn-mcp-step-01 and expose the MCP endpoint at /mcp. Pin TypeScript 7 and use it only to type-check (noEmit), because Wrangler bundles the code. In tsconfig, use moduleResolution "bundler" and isolatedModules, and list ./worker-configuration.d.ts and node in types (install @types/node). Set compatibility_date in the wrangler config to today's date, with no nodejs_compat flag, because Node.js compatibility is on by default for dates from 2026-08-04. Add a typecheck script that runs wrangler types && tsc. Leave the existing README.md in that folder unchanged, because it belongs to the bootcamp. Explain each file in one or two sentences.
+
+---
+
+## Build instruction 3 — add the tools
+
+Add two tools: `greet`, which takes a required `name` string and returns a friendly greeting, and `get_time`, which takes an optional IANA `timezone` and returns the current time. Write clear descriptions and input schemas.
+
+---
+
+## Build instruction 4 — test locally with the Inspector
+
+Start the server locally and tell me how to open the MCP Inspector against it. Then list the tools and call each one so we can see the responses.
+
+---
+
+## Build instruction 5 — add a concurrency test
+
+Add a test with Vitest and the Workers test pool that sends 20 concurrent tools/call requests with different names to greet and checks that each response has its own name. Then explain what would break if the McpServer were created once at module level instead of inside the factory.
+
+---
+
+## Build instruction 6 — deploy
+
+Walk me through logging in to Wrangler and deploying this Worker. After deploying, tell me the exact MCP URL to use in clients.
+
+---
+
+## Build instruction 7 — connect it to clients
+
+Give me step-by-step instructions to add this server as a custom connector in claude.ai, Claude Desktop and ChatGPT (as a custom MCP server), and a test prompt for each that should make the model call `greet`.
+
+---
+
+## Build instruction 8 — review and write NOTES.md
+
+Review the code for anything unclear or unnecessary. Then write a short NOTES.md in step-01-hello-world/ explaining how to run, test and deploy this server (don't touch README.md, which belongs to the bootcamp). Don't commit: I'll read the diff and commit it myself in GitHub Desktop.
