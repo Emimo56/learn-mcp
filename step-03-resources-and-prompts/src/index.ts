@@ -216,6 +216,36 @@ function buildServer(): McpServer {
 		},
 	);
 
+	server.registerPrompt(
+		"summarize_notes",
+		{
+			title: "Summarize notes",
+			description: "Ask the model to summarize saved account notes, optionally only those matching a tag.",
+			argsSchema: z.object({
+				tag: z
+					.string()
+					.optional()
+					.describe("Only summarize notes mentioning this tag, such as a company or topic."),
+			}),
+		},
+		({ tag }) => ({
+			// A prompt never does the work itself — it only hands back a canned
+			// instruction standing in for what the person would have typed, which the
+			// model then carries out using the tools/resources already registered above.
+			messages: [
+				{
+					role: "user",
+					content: {
+						type: "text",
+						text: tag
+							? `Summarize the notes tagged "${tag}", using the notes tools and resources available.`
+							: "Summarize the notes, using the notes tools and resources available.",
+					},
+				},
+			],
+		}),
+	);
+
 	return server;
 }
 
