@@ -15,6 +15,8 @@ coverage/
 .env
 .env.*
 !.env.example
+secrets.local.txt
+*.secrets-file.txt
 
 # OS and editor clutter
 .DS_Store
@@ -25,3 +27,6 @@ hyperdrive.json
 # Python caches from the bootcamp skills
 __pycache__/
 *.pyc
+LOCAL-TESTING.md
+LEARNING-QUESTIONS.md
+step-03-resources-and-prompts/LOCAL-TESTING-step-03.md
