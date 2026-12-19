@@ -340,12 +340,20 @@ export default {
 		// Better Auth serves its own sign-in/sign-up/session endpoints under
 		// /api/auth, and its OAuth discovery documents under /.well-known —
 		// both need to reach the real auth.handler, not the MCP handler below.
+
+
+		//. Re-enabling, Claude's next tool call goes straight back to line 348 using its already-stored access token — if that token's still valid, requireMcpAuth verifies it fine (no new sign-in needed), and line 369's live DB check still re-confirms current role. Only if the token had expired/been revoked would Claude be sent back through sign-in (hitting line 343) to get a fresh one
 		if (url.pathname.startsWith("/api/auth") || url.pathname.startsWith("/.well-known")) {
 			const auth = createAuth(workerEnv, request);
 			return auth.handler(request);
 		}
 
+
+
+		//every tool call: a tool call (create_note, list_notes, etc.) is a POST to /mcp, so it always hits line 348, 
+		// never 343. Line 343 (/api/auth, /.well-known) only fires during sign-in/token-issuance/discovery — not tool calls.
 		if (url.pathname === "/mcp") {
+			
 			const auth = createAuth(workerEnv, request);
 			// requireMcpAuth checks the token's signature, issuer, audience and
 			// expiry itself, and sends back the correct 401 (with the discovery
