@@ -1,0 +1,2 @@
+BETTER_AUTH_SECRET=replace-with-a-long-random-value-for-local-dev-only
+DATABASE_URL=postgresql://replace-with-your-neon-step-06-dev-branch-connection-string
