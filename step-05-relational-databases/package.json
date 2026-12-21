@@ -7,7 +7,9 @@
     "dev": "cf dev",
     "test": "vitest run",
     "deploy": "cf deploy",
-    "typecheck": "cf workers types && tsc"
+    "typecheck": "cf workers types && tsc",
+    "db:migrate": "tsx --env-file=.dev.vars scripts/migrate.ts",
+    "seed:my-company": "tsx --env-file=.dev.vars scripts/seed-my-company.ts"
   },
   "dependencies": {
     "@better-auth/cimd": "^1.7.30",
@@ -15,6 +17,7 @@
     "@modelcontextprotocol/server": "2.4.0",
     "agents": "0.35.0",
     "better-auth": "^1.7.30",
+    "pg": "^8.13.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -22,10 +25,12 @@
     "@cloudflare/vitest-plugin": "1.13.0",
     "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "24.19.4",
+    "@types/pg": "^8.11.10",
     "auth": "^1.7.30",
     "cf": "^1.2.0",
     "typescript": "7.0.2",
     "vite": "8.4.2",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "tsx": "^4.19.2"
   }
 }

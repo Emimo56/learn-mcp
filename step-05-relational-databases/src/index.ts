@@ -6,6 +6,7 @@ import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { createAuth } from "./auth";
 import { consentPage, signInPage } from "./pages";
+import { getPool } from "./db";
 
 /** The signed-in caller's identity, as Prompt 5's /mcp route verified it. */
 interface Identity {
@@ -13,6 +14,120 @@ interface Identity {
 	tenant: string;
 	role: string;
 }
+const SCHEMA_DESCRIPTION = {
+	customers: {
+		columns: ["org_id", "customer_id", "name", "email", "city"],
+		primaryKey: ["org_id", "customer_id"],
+		foreignKeys: [] as { columns: string[]; references: string }[],
+	},
+	categories: {
+		columns: ["org_id", "category_id", "name"],
+		primaryKey: ["org_id", "category_id"],
+		foreignKeys: [] as { columns: string[]; references: string }[],
+	},
+	products: {
+		columns: ["org_id", "product_id", "category_id", "name", "price"],
+		primaryKey: ["org_id", "product_id"],
+		foreignKeys: [{ columns: ["org_id", "category_id"], references: "categories" }],
+	},
+	orders: {
+		columns: ["org_id", "order_id", "customer_id", "order_date"],
+		primaryKey: ["org_id", "order_id"],
+		foreignKeys: [{ columns: ["org_id", "customer_id"], references: "customers" }],
+	},
+	order_items: {
+		columns: ["org_id", "order_id", "product_id", "quantity", "unit_price"],
+		primaryKey: ["org_id", "order_id", "product_id"],
+		foreignKeys: [
+			{ columns: ["org_id", "order_id"], references: "orders" },
+			{ columns: ["org_id", "product_id"], references: "products" },
+		],
+	},
+} as const;
+
+const BUSINESS_QUESTIONS = {
+	monthly_revenue: {
+		description: "Total revenue per calendar month.",
+		sql: `SELECT to_char(o.order_date, 'YYYY-MM') AS month, SUM(oi.quantity * oi.unit_price) AS revenue
+			FROM order_items oi JOIN orders o ON o.org_id = oi.org_id AND o.order_id = oi.order_id
+			WHERE oi.org_id = $1 GROUP BY month ORDER BY month`,
+	},
+	top_products: {
+		description: "The 5 products with the highest total revenue.",
+		sql: `SELECT p.name, SUM(oi.quantity * oi.unit_price) AS revenue
+			FROM order_items oi JOIN products p ON p.org_id = oi.org_id AND p.product_id = oi.product_id
+			WHERE oi.org_id = $1 GROUP BY p.name ORDER BY revenue DESC LIMIT 5`,
+	},
+	best_customers: {
+		description: "The 5 customers who have spent the most in total.",
+		sql: `SELECT c.name, SUM(oi.quantity * oi.unit_price) AS total_spent
+			FROM order_items oi
+			JOIN orders o ON o.org_id = oi.org_id AND o.order_id = oi.order_id
+			JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+			WHERE oi.org_id = $1 GROUP BY c.name ORDER BY total_spent DESC LIMIT 5`,
+	},
+	category_revenue: {
+		description: "Total revenue per product category.",
+		sql: `SELECT cat.name AS category, SUM(oi.quantity * oi.unit_price) AS revenue
+			FROM order_items oi
+			JOIN products p ON p.org_id = oi.org_id AND p.product_id = oi.product_id
+			JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+			WHERE oi.org_id = $1 GROUP BY cat.name ORDER BY revenue DESC`,
+	},
+	orders_by_city: {
+		description: "How many orders came from customers in each city.",
+		sql: `SELECT c.city, count(*) AS order_count
+			FROM orders o JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+			WHERE o.org_id = $1 GROUP BY c.city ORDER BY order_count DESC`,
+	},
+	average_order_value: {
+		description: "The average total value of an order.",
+		sql: `SELECT avg(order_total) AS average_order_value FROM (
+			SELECT order_id, SUM(quantity * unit_price) AS order_total
+			FROM order_items WHERE org_id = $1 GROUP BY order_id
+		) t`,
+	},
+	recent_orders: {
+		description: "The 10 most recent orders, with customer name and total.",
+		sql: `SELECT o.order_id, to_char(o.order_date, 'YYYY-MM-DD') AS order_date, c.name AS customer_name, SUM(oi.quantity * oi.unit_price) AS total
+			FROM orders o
+			JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+			JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+			WHERE o.org_id = $1 GROUP BY o.order_id, o.order_date, c.name
+			ORDER BY o.order_date DESC LIMIT 10`,
+	},
+	product_count_by_category: {
+		description: "How many products exist in each category.",
+		sql: `SELECT cat.name AS category, count(*) AS product_count
+			FROM products p JOIN categories cat ON cat.org_id = p.org_id AND cat.category_id = p.category_id
+			WHERE p.org_id = $1 GROUP BY cat.name ORDER BY product_count DESC`,
+	},
+	customer_count: {
+		description: "The total number of customers.",
+		sql: `SELECT count(*) AS customer_count FROM customers WHERE org_id = $1`,
+	},
+	revenue_by_quarter: {
+		description: "Total revenue per calendar quarter.",
+		sql: `SELECT to_char(o.order_date, '"Q"Q YYYY') AS quarter, SUM(oi.quantity * oi.unit_price) AS revenue
+			FROM order_items oi JOIN orders o ON o.org_id = oi.org_id AND o.order_id = oi.order_id
+			WHERE oi.org_id = $1 GROUP BY quarter ORDER BY quarter`,
+	},
+} as const;
+
+const COMPARISONS = {
+	customer_count: {
+		flatSql: "SELECT count(DISTINCT customer_email) AS value FROM staging.flat_sales",
+		normalizedSql: "SELECT count(*) AS value FROM customers WHERE org_id = $1",
+	},
+	product_count: {
+		flatSql: "SELECT count(DISTINCT product_name) AS value FROM staging.flat_sales",
+		normalizedSql: "SELECT count(*) AS value FROM products WHERE org_id = $1",
+	},
+	total_revenue: {
+		flatSql: "SELECT SUM(quantity * unit_price) AS value FROM staging.flat_sales",
+		normalizedSql: "SELECT SUM(quantity * unit_price) AS value FROM order_items WHERE org_id = $1",
+	},
+} as const;
 
 function readIdentity(ctx: McpRequestContext): Identity {
 	const extra = ctx.authInfo?.extra;
@@ -76,6 +191,115 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 		},
 	);
 
+	server.registerTool(
+		"describe_schema",
+		{
+			title: "Describe the sales database schema",
+			description:
+				"Describe the sales database's tables, columns, primary keys and foreign keys. " +
+				"Use this before answering questions about how the data is structured, or before calling " +
+				"answer_business_question, so you know what tables and relationships exist.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				tables: z.array(
+					z.object({
+						name: z.string(),
+						columns: z.array(z.string()),
+						primaryKey: z.array(z.string()),
+						foreignKeys: z.array(z.object({ columns: z.array(z.string()), references: z.string() })),
+					}),
+				),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const tables = Object.entries(SCHEMA_DESCRIPTION).map(([name, table]) => ({
+				name,
+				columns: [...table.columns],
+				primaryKey: [...table.primaryKey],
+				foreignKeys: table.foreignKeys.map((fk) => ({ columns: [...fk.columns], references: fk.references })),
+			}));
+			return {
+				content: [{
+					type: "text",
+					text: `${tables.length} tables:\n${tables.map((t) => `- ${t.name} (${t.columns.join(", ")})`).join("\n")}`,
+				}],
+				structuredContent: { tables },
+			};
+		},
+	);
+	server.registerTool(
+		"answer_business_question",
+		{
+			title: "Answer a business question",
+			description:
+				"Answer one of a fixed set of business questions about your company's sales data. " +
+				"Each question runs a reviewed, parameterized SQL query scoped to your company — never arbitrary SQL.",
+			inputSchema: z.object({
+				// Object.keys loses the literal string-union type Zod's enum wants,
+				// so it's cast back; the cast is safe because BUSINESS_QUESTIONS is
+				// a fixed, non-empty object defined right above.
+				question: z.enum(Object.keys(BUSINESS_QUESTIONS) as [string, ...string[]]),
+			}),
+			outputSchema: z.object({
+				question: z.string(),
+				rows: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.null()]))),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ question }) => {
+			const pool = getPool(env.DATABASE_URL);
+			const { sql } = BUSINESS_QUESTIONS[question as keyof typeof BUSINESS_QUESTIONS];
+			const { rows } = await pool.query(sql, [identity.tenant]);
+			const summary = rows
+				.map((row) => Object.entries(row).map(([key, value]) => `${key}: ${value}`).join(", "))
+				.join("\n");
+			return {
+				content: [{ type: "text", text: `${question} (${rows.length} row(s)):\n${summary}` }],
+				structuredContent: { question, rows },
+			};
+		},
+	);
+
+	server.registerTool(
+		"compare_designs",
+		{
+			title: "Compare the flat spreadsheet to the normalized design",
+			description:
+				"Run the same question against the original flat spreadsheet and the normalized tables, " +
+				"and report whether they differ. Use this to explain why normalization matters — " +
+				"use answer_business_question instead to actually answer a business question.",
+			inputSchema: z.object({
+				question: z.enum(Object.keys(COMPARISONS) as [string, ...string[]]),
+			}),
+			outputSchema: z.object({
+				question: z.string(),
+				flatResult: z.number().nullable(),
+				normalizedResult: z.number().nullable(),
+				differs: z.boolean(),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ question }) => {
+			const pool = getPool(env.DATABASE_URL);
+			const { flatSql, normalizedSql } = COMPARISONS[question as keyof typeof COMPARISONS];
+			const flatRes = await pool.query(flatSql);
+			const normalizedRes = await pool.query(normalizedSql, [identity.tenant]);
+			const flatResult = flatRes.rows[0]?.value == null ? null : Number(flatRes.rows[0].value);
+			const normalizedResult = normalizedRes.rows[0]?.value == null ? null : Number(normalizedRes.rows[0].value);
+			const differs = flatResult !== normalizedResult;
+			return {
+				content: [{
+					type: "text",
+					text: `${question}: flat table says ${flatResult}, normalized tables say ${normalizedResult}.` +
+						(differs
+							? " They differ — the flat table's 1NF-violation rows (1028/1029) are counted there but excluded from the normalized design."
+							: " They match."),
+				}],
+				structuredContent: { question, flatResult, normalizedResult, differs },
+			};
+		},
+	);
 
 	return server;
 }
