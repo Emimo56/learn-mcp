@@ -251,6 +251,23 @@ Apply the migrations to a fresh Neon branch, set the secret, deploy, and give me
 - **D.** A nightly job that finds orders pointing to missing customers and sets their `customer_id` to null
 
 ### Answers
+1- c
+2- A
+3- B. It picks up the change on its next turn, because instructions are reread every turn
+4 - B. A tool that takes one of several named questions and runs a fixed, reviewed, parameterized query
+5 A. The query concatenates input into SQL; pass name as a query parameter so the driver handles it
+6 - C. Added a new numbered migration that makes the change, so every database applies it once in order
+7 - B. In a Worker secret, with a local .dev.vars file that git ignores for development
+8 D. A reviewer subagent with read-only tools that returns a short verdict for each file
+9 - A. Return each table's columns, keys and links, with no sample rows, so the result stays small
+10 C. Read the SQL, and check its result against a total worked out another way on a small sample
+11 D. A junction table product_categories keyed by (product_id, category_id), both of them foreign keys
+12 C. First normal form: put the numbers in a customer_phones table, one row per number
+13 D. Store each day's catalog prices in Workers KV, and have invoices read the value from the sale date
+14 B. A CHECK (quantity > 0) and NOT NULL in the schema, so the database refuses any bad row
+15 A. A foreign key from orders.customer_id to customers, so the delete is refused while the customer still has orders
+
+
 
 <details>
 <summary>Open the answers only after you have answered all fifteen</summary>
