@@ -1,3 +1,5 @@
+Live `/mcp` URL: https://learn-mcp-step-06.emimo56.workers.dev/mcp
+
 ## Direct vs pooled connection for `.dev.vars` / migrations
 
 Turn pooling off — use the **direct** connection string for `.dev.vars`/migrations. Reasons, briefly:
@@ -278,3 +280,419 @@ const rows = await forTenant(pool, identity.tenant, async (client) => {
 ```
 
 Here `fn` is that `async (client) => {...}` arrow function. `forTenant` calls it, passes it the connected/transaction-ready `client`, and `result` ends up being `rows` — exactly what that arrow function returned.
+
+## `create_order`: setting the tenant on its own hand-rolled transaction
+
+`create_order` doesn't call `forTenant` — it needs to run several statements across one transaction it controls itself (`BEGIN` ... check customer ... check products ... insert order ... insert order_items ... `COMMIT`/`ROLLBACK`), not the single-callback shape `forTenant` offers. So it has to set the tenant itself, on the same connection, before any other query runs.
+
+**What changed**, right after `BEGIN` in `src/index.ts`:
+
+```ts
+await client.query("BEGIN");
+await client.query("SELECT set_config('app.tenant_id', $1, true)", [identity.tenant]);
+
+// Same "not found" wording whether the row is missing or belongs
+// to another company (lesson 19.10) — neither case tells the
+// caller which it was.
+const customerCheck = await client.query(
+```
+
+**Why it was needed:** every query on this connection after `BEGIN` (`customerCheck`, the product lookup, the `orders` insert, the `order_items` inserts) is checked by the RLS policies on `customers`, `products`, `orders` and `order_items`. Those policies compare `org_id` against `current_setting('app.tenant_id', true)`. Without the `set_config` call, that stays null, so:
+
+- every `SELECT` would see zero rows (not another company's rows — no rows, because `USING` fails closed), so `customerCheck` would always report "not found" and the product lookup would always report every product "not found", even for the right company.
+- every `INSERT` would be rejected by `WITH CHECK`, so the `orders` and `order_items` inserts would fail.
+
+Details of the line itself:
+- Placed right after `BEGIN`, before any other query on `client`.
+- Uses `identity.tenant` (from the verified token), never a value from the tool's input (`customerId`/`items`).
+- Bound as a parameter (`$1`), not string-concatenated.
+- `true` as the third argument to `set_config` makes it transaction-local, so it's cleared automatically on `COMMIT`/`ROLLBACK` and never leaks to the next request that reuses this pooled connection.
+
+Nothing else in the function changed — the rest already passed `identity.tenant` as `org_id` in its own `WHERE` clauses and `INSERT` columns (the application-level scoping). This one line turns on the database-level backstop (RLS) for this tool, matching what `forTenant` already does for the others. With both in place, `create_order` is scoped twice: the tool's own `WHERE org_id = $1` checks, and RLS enforcing the same thing independently — so if a future edit ever broke the `WHERE org_id` check, RLS would still block it.
+
+## Why `create_order` (and every tool) still calls `getPool(env)` when `forTenant` lives in `tenant.ts`
+
+Two different jobs:
+
+- **`getPool(env)` (`src/db.ts`) answers "how do I even reach Postgres?"** It builds (once, cached) the actual `pg.Pool` — the thing that knows the connection string (Hyperdrive's pooled one in production, `DATABASE_URL` locally) and owns a small set of real TCP connections to Neon it can hand out and take back. `tenant.ts` can't do this job: it has no idea what env bindings exist or what the connection string is — that's Cloudflare/Hyperdrive config knowledge, and it belongs only in `db.ts`.
+- **`forTenant` (`src/tenant.ts`) answers "given *a* pool, borrow one connection from it, make it safe for one company, and run my queries."** Its signature takes a `Pool` as its first argument:
+
+  ```ts
+  export async function forTenant<T>(
+  	pool: Pool,
+  	orgId: string,
+  	fn: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+  ```
+
+  It never creates a pool itself — it only calls `pool.connect()` to check out one connection, runs `BEGIN` / `set_config` / the callback / `COMMIT` on that one connection, then releases it. If nobody called `getPool(env)` first, there would be no `pool` to pass in.
+
+So the call sequence in every tool is:
+
+```
+getPool(env)          → "give me the shared pool for this Worker"
+  ↓
+pool.connect()         → "lend me one connection from that pool" (forTenant does this internally;
+  or forTenant(pool,…)    create_order does it by hand, since it needs one connection held across
+                           several statements with its own BEGIN/COMMIT/ROLLBACK)
+  ↓
+set_config(...)        → "on this one connection, for this one transaction, say which company this is"
+```
+
+`create_order` still needs `const pool = getPool(env);` for the same reason `list_orders` and `get_sales_summary` do — it's the only place in the tool that obtains the pool at all. It just then uses `pool.connect()` directly instead of `forTenant`, because it needs the connection held open across multiple queries with manual `COMMIT`/`ROLLBACK`.
+
+In short: `db.ts` = how to reach the database at all. `tenant.ts` = how to make one borrowed connection speak for one company, for one transaction. They aren't alternatives to each other — every tool needs both, in that order.
+
+## Data-matrix test (prompt 6): what `InMemoryTransport.createLinkedPair()` does
+
+`InMemoryTransport.createLinkedPair()` creates two linked "ends" of an in-process MCP transport — one for the client, one for the server — so they can talk to each other without any real network, HTTP request, or socket involved.
+
+Breaking it down:
+
+- **MCP needs a transport.** Normally an MCP client and server talk over something real — stdio, or Streamable HTTP (what the deployed Worker actually uses at `/mcp`). A "transport" is just whatever object knows how to send and receive MCP's JSON-RPC messages between the two sides.
+- **`createLinkedPair()` fakes that transport in memory.** It returns a tuple `[clientTransport, serverTransport]` — two objects wired directly to each other. Anything `clientTransport` "sends" shows up as something `serverTransport` "receives", and vice versa. No bytes go over a wire; it's just function calls and in-memory queues under the hood.
+- **Then each side gets connected to its real object:**
+
+  ```ts
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  ```
+
+  `client` is a real `@modelcontextprotocol/client` `Client`, and `server` is the real `McpServer` `buildServer(ctx)` built — same server object with the same tools registered as in production. They just happen to be talking to each other through this fake in-memory pipe instead of through `requireMcpAuth` and an HTTP request.
+
+**Why the tests use this instead of real HTTP:** `buildServer(ctx)` only needs a `McpRequestContext` with `authInfo.extra` already filled in (which the real `/mcp` route normally produces only *after* verifying a token). Testing tool logic by replaying the real OAuth dance over HTTP on every test would mean re-testing Better Auth itself each time. So the test skips straight to that point: hand-build the identity, get a real server instance for it, and talk to it over this in-memory transport. The tool-calling code path (`client.callTool(...)` → the registered handler) is exactly the same as production; only the "how did we get a trusted identity" step is faked.
+
+So in the data-matrix test, `connectAsIdentity(acme)` builds a server as if `acme` had already signed in and been verified, wires up this in-memory pair, and gives back `client` — a live MCP client that can call `list_orders`, `create_order`, etc., with real responses coming from real database queries, just with no actual HTTP/OAuth round-trip in between.
+
+## Data-matrix test, chunk 1: seeding two companies
+
+New file: `test/tenant-isolation.test.ts`. What goes near the top:
+
+```ts
+import { beforeAll, describe, expect, it } from "vitest";
+import { env } from "cloudflare:test";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport, type McpRequestContext } from "@modelcontextprotocol/server";
+import { Pool } from "pg";
+import { buildServer } from "../src/index";
+
+const acme = { userId: "user-acme", tenant: "org-acme-matrix", role: "owner" };
+const beta = { userId: "user-beta", tenant: "org-beta-matrix", role: "owner" };
+
+async function connectAsIdentity(identity: { userId: string; tenant: string; role: string }) {
+	const ctx: McpRequestContext = {
+		era: "modern",
+		authInfo: { token: "", clientId: "", scopes: [], extra: identity },
+	};
+	const server = buildServer(ctx);
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	const client = new Client({ name: "test-client", version: "0.0.0" });
+	await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+	return client;
+}
+
+beforeAll(async () => {
+	const ownerPool = new Pool({ connectionString: env.DATABASE_URL });
+	for (const org of [acme.tenant, beta.tenant]) {
+		await ownerPool.query(
+			`INSERT INTO customers (org_id, name, email, city)
+			 SELECT $1, name, email, city FROM customers WHERE org_id = 'demo'`,
+			[org],
+		);
+		await ownerPool.query(
+			`INSERT INTO categories (org_id, name)
+			 SELECT $1, name FROM categories WHERE org_id = 'demo'`,
+			[org],
+		);
+		await ownerPool.query(
+			`INSERT INTO products (org_id, name, category_id, price)
+			 SELECT $1, dp.name, myc.category_id, dp.price
+			 FROM products dp
+			 JOIN categories democ ON democ.org_id = 'demo' AND democ.category_id = dp.category_id
+			 JOIN categories myc ON myc.org_id = $1 AND myc.name = democ.name
+			 WHERE dp.org_id = 'demo'`,
+			[org],
+		);
+	}
+	await ownerPool.end();
+});
+```
+
+Why each piece:
+
+- `acme` / `beta` reuse the exact `connectAsIdentity` pattern from `test/index.test.ts` — same shape of fake identity, same in-memory MCP client, no HTTP or OAuth. This test needs its own copy because it's a separate file.
+- Two different org IDs (`org-acme-matrix`, `org-beta-matrix`), not `org-acme`/`org-beta` from `index.test.ts` — keeping them distinct means this test's data can't collide with that file's, even though both run against the same dev database.
+- Seeding runs through `new Pool({ connectionString: env.DATABASE_URL })` — the owner role, directly, with no `set_config` at all. That's deliberate: the owner role bypasses RLS (it's `BYPASSRLS` by default on Neon, as this file already found), so it can freely create rows for any `org_id`, which is exactly what seeding test fixtures needs. Same trick `scripts/seed-my-company.ts` already uses.
+- Only `customers`, `categories`, `products` are seeded here — no `orders`/`order_items` yet, because the matrix test will create its own orders through `create_order` itself (one of the tools under test), rather than pre-seeding them.
+- `beforeAll` (not `beforeEach`) — this data only needs to exist once for the whole file; nothing in these tests should delete or mutate another test's rows.
+
+## Data-matrix test, chunk 2: a placeholder to confirm seeding runs clean
+
+Right after the `beforeAll` block, add:
+
+```ts
+describe("tenant isolation data matrix", () => {
+	it("placeholder", () => {
+		expect(true).toBe(true);
+	});
+});
+```
+
+A `.test.ts` file with only a `beforeAll` and no `it(...)` either errors or reports "no tests found" in Vitest — the placeholder just lets you confirm the seeding step runs cleanly before adding real assertions next.
+
+## Data-matrix test, chunk 3: why `beforeAll` got removed, and seeding moved to a script
+
+**Why we removed `beforeAll` from `tenant-isolation.test.ts`:** it tried to open a Postgres connection using `env.DATABASE_URL` (the owner-role credential) from inside the test file. But Vitest here runs every test inside workerd (the Cloudflare Workers sandbox), via `@cloudflare/vitest-plugin` — the same sandbox the deployed Worker runs in. `env.DATABASE_URL` was never declared as a binding in `cloudflare.config.ts` (only `AUTH_DB`, `CONNECTOR_DATABASE_URL`, `HYPERDRIVE` are), so inside that sandbox it's just `undefined`. `new Pool({ connectionString: undefined })` had nothing to connect to → the "proxy request failed" error. So seeding moved outside the test file entirely, into the existing Node script (`seed-my-company.ts`), which runs with real `process.env` outside the sandbox.
+
+**Why `connector-role.test.ts` suddenly shows up in the error output:** it didn't suddenly start failing — it's always been the source of that exact message, both times. Vitest runs all 5 test files in one process; the "Unhandled Rejection" section at the bottom just reports every stray rejection from the whole run, and attributes each one to whichever file was running when it fired. `connector-role.test.ts` opens its own `pg.Pool` and calls `pool.end()` at the end of its one test — the only place in the suite doing a raw Postgres connection teardown — so it's the one that occasionally throws this socket-close race. Nothing changed; it's just the same message showing up again on a second `npm test` run.
+
+**Why we need to run the seed script to create the orgs:** `list_orders`, `get_sales_summary`, etc. all read real rows from `customers`/`products`/`orders`. For the matrix test to prove "company A never sees company B's rows," both companies need actual rows in those tables first — otherwise every query just returns empty, and an empty result can't tell you whether isolation is working or whether there's simply nothing there. The seed script copies the existing `demo` company's sample rows under a new `org_id`, using the owner role, which bypasses RLS and so can see across companies to copy data. Test code running as the `step06_connector` role can't bypass RLS, so it could never do this copying itself — it's restricted to whichever one company's rows `app.tenant_id` is currently set to.
+
+## Data-matrix test, chunk 4: how `connectAsIdentity(identity)` actually uses `identity`
+
+Question: `connectAsIdentity` returns a brand-new `client` every call, and `acme`/`beta` are passed in as `identity` — where does that `identity` actually get used, since nothing in the function body obviously reads it after the first few lines?
+
+```ts
+async function connectAsIdentity(identity: { userId: string; tenant: string; role: string }) {
+	const ctx: McpRequestContext = {
+		era: "modern",
+		authInfo: { token: "", clientId: "", scopes: [], extra: identity },   // ← identity goes in here
+	};
+	const server = buildServer(ctx);   // ← and gets baked into this specific server instance
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+	const client = new Client({ name: "test-client", version: "0.0.0" });
+	await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+	return client;   // ← this client is now permanently wired to THAT server only
+}
+```
+
+**Where `identity` actually gets used:** `extra: identity` puts the whole `{ userId, tenant, role }` object into `ctx.authInfo.extra`. Then `buildServer(ctx)` is called — see `src/index.ts:149-150`:
+
+```ts
+export function buildServer(ctx: McpRequestContext): McpServer {
+	const identity = readIdentity(ctx);
+```
+
+`readIdentity(ctx)` pulls `userId`/`tenant`/`role` straight back out of `ctx.authInfo.extra` — i.e. out of the exact object passed in to `connectAsIdentity`. So `buildServer(acme-ctx)` vs `buildServer(beta-ctx)` produces two different `McpServer` objects, each built around its own `identity` constant.
+
+**Why that matters for every tool call afterward:** every `server.registerTool("list_orders", ..., async (...) => { ... identity.tenant ... })` handler is a closure — it captures the specific `identity` variable from the `buildServer` call that created it. The server built for acme has `list_orders` permanently reading `identity.tenant === "org-acme-matrix"`, forever. The server built for beta has a completely separate copy of that same handler, reading `"org-beta-matrix"`.
+
+**Then the transport wiring:** `InMemoryTransport.createLinkedPair()` creates two ends of one private pipe. `client.connect(clientTransport)` and `server.connect(serverTransport)` join the `client` about to be returned to that one `server` — not to the MCP server in general, to this one instance, until disconnected.
+
+So:
+
+```ts
+const acmeClient = await connectAsIdentity(acme);
+const betaClient = await connectAsIdentity(beta);
+```
+
+gives back two `Client` objects that look identical on the outside, but `acmeClient` can only ever talk to the acme-flavored server, and `betaClient` can only ever talk to the beta-flavored server. Every `acmeClient.callTool(...)` runs acme's closures (`identity.tenant === "org-acme-matrix"`); every `betaClient.callTool(...)` runs beta's. That's the whole mechanism the matrix test depends on — not two interchangeable clients, but two clients each hard-wired to a different company from the moment they're created.
+
+**`const client = new Client({ name: "test-client", version: "0.0.0" });` — why this line:**
+
+It creates an actual MCP client-side object from the `@modelcontextprotocol/client` package — the same class real callers like Claude or ChatGPT use under the hood to talk to an MCP server. A real instance is needed because `server.registerTool(...)` handlers aren't meant to be called as plain functions; they're meant to be reached through the MCP protocol (`callTool`, with its request/response shape, schema validation, etc.). Using the real `Client` class means the test exercises the server exactly the way a genuine caller would, not a shortcut that skips protocol-level checks.
+
+**Why it needs `{ name, version }`:** MCP's handshake (the `initialize` call that happens automatically inside `client.connect(...)`) always exchanges client identity info with the server — a `clientInfo: { name, version }` field, similar to a browser sending a `User-Agent` string. It's required metadata for that handshake to complete; the server doesn't branch on it or care what the values are. `"test-client"` / `"0.0.0"` are placeholder values that satisfy the handshake without meaning anything — the same idea `test/index.test.ts` already uses.
+
+**Why `new`, not reuse one shared client:** each `Client` instance can only be connected to one transport (one linked pair) at a time. Since `connectAsIdentity` is called twice — once for acme, once for beta — each call needs its own fresh `Client`, each wired to its own transport pair, each talking to its own server instance. A single shared `Client` couldn't be connected to two different servers simultaneously.
+
+## Planted bugs (prompt 6 / README requirement)
+
+The README (step-06, prompt 6) requires exactly this: plant two bugs that the data matrix must catch, then remove them; plant a third that the matrix *can't* catch because RLS covers for it, and add a separate check of the queries themselves that does catch it; then explain in NOTES.md which check catches which bug. Everything below follows that requirement, one bug at a time.
+
+### Bug 1 — a policy whose `WITH CHECK` is always true
+
+**Why this exact mistake (the README's own reasoning):** the README specifically rules out "no `WITH CHECK` at all" as the bug, because a policy with no `WITH CHECK` wouldn't actually leak — Postgres then checks new rows against `USING` instead. The real mistake has to be a `WITH CHECK` that's explicitly always-true, which turns off the write-side check on purpose while leaving `USING` (the read-side check) alone.
+
+**Plant it** (Neon console, SQL Editor, dev branch). **Correction:** this must target the `customers` table, not `orders` — the catching test (below) inserts into `customers`, so that's the policy that has to be weakened for the test to actually exercise anything:
+
+```sql
+ALTER POLICY tenant_isolation ON customers
+	USING (org_id = current_setting('app.tenant_id', true))
+	WITH CHECK (true);
+```
+
+`USING (...)` is untouched, so reads stay correctly scoped. `WITH CHECK (true)` is the bug: it stops checking `org_id` on every `INSERT` (and on the new row version of an `UPDATE`), so any session can write a row claiming *any* company's `org_id` and Postgres won't reject it — reads still look isolated, which is what makes it sneaky.
+
+**The matrix test that catches it** (already in `test/tenant-isolation.test.ts`):
+
+```ts
+it("a company cannot insert a row claiming another company's org_id", async () => {
+	const pool = new Pool({ connectionString: env.HYPERDRIVE.connectionString });
+	try {
+		await forTenant(pool, beta.tenant, async (client) => {
+			await client.query(
+				"INSERT INTO customers (org_id, name, email, city) VALUES ($1, 'Intruder', 'intruder@example.com', 'Nowhere')",
+				[acme.tenant],
+			);
+		});
+	} catch {
+		// Expected: the policy should refuse this insert.
+	}
+
+	const pool2 = new Pool({ connectionString: env.HYPERDRIVE.connectionString });
+	try {
+		const leaked = await forTenant(pool2, acme.tenant, (client) =>
+			client.query("SELECT 1 FROM customers WHERE email = 'intruder@example.com'"));
+
+		await forTenant(pool2, acme.tenant, (client) =>
+			client.query("DELETE FROM customers WHERE email = 'intruder@example.com' AND org_id = $1", [acme.tenant]));
+
+		expect(leaked.rowCount).toBe(0);
+	} finally {
+		await pool2.end().catch(() => {});
+	}
+});
+```
+
+As beta, it tries to insert a row claiming acme's `org_id` (wrapped in `try`/`catch` because under the *correct* policy this insert should throw, and the catch just swallows that expected failure). It then reconnects as acme and checks whether that row is visible — `rowCount` is `0` under the correct policy (insert was refused, nothing to find) and `1` under Bug 1 (insert silently succeeded) — cleaning the row up either way so one run can't corrupt the next.
+
+**Revert:**
+
+```sql
+ALTER POLICY tenant_isolation ON customers
+	USING (org_id = current_setting('app.tenant_id', true))
+	WITH CHECK (org_id = current_setting('app.tenant_id', true));
+```
+
+**Confirmed run result:** "All green — `5 passed (5)`, `17 passed (17)` ... Bug 1 is fully done: planted, caught, cleaned up, reverted, re-verified."
+
+**Why the test has a `DELETE` cleanup step, not just the `SELECT`:** the test's first version (before the `DELETE` line existed) had no cleanup at all. Planting the bug and running the test worked exactly as intended — beta's insert succeeded, so a real row with `org_id = 'org-acme-matrix'`, `email = 'intruder@example.com'` actually landed in the real `customers` table on Neon (this is a real, persistent database, not reset between test runs). After reverting `WITH CHECK` back to the correct policy, the test *still* failed — not because the bug was back, but because that leftover row was never deleted, so acme's `SELECT ... WHERE email = 'intruder@example.com'` kept finding it (`expected 1 to be +0`). This looked suspicious at first ("it shouldn't have been inserted in first place") but was confirmed, not assumed: running `SELECT customer_id, org_id, name, email FROM customers WHERE email = 'intruder@example.com';` directly in the Neon console showed the row really did have `org_id = 'org-acme-matrix'` — real, confirmed evidence that beta's insert had succeeded while the bug was live. That row was deleted manually once (`DELETE FROM customers WHERE email = 'intruder@example.com';`), and the test itself was given its own `DELETE` step (the one already shown above, run as `acme` right after the `SELECT`, "clean up regardless of outcome, so a leak in this run never survives into the next one") so this can't happen again on a future run of either the real bug or an accidental one.
+
+### Bug 2 — a query that skips `forTenant`
+
+**Plant it.** In `src/index.ts`'s `list_orders`, swap the `forTenant(pool, identity.tenant, (client) => client.query(...))` wrapper for a bare `pool.query(...)` call, same SQL and params:
+
+```ts
+const { rows } = await pool.query(
+	`SELECT o.order_id, to_char(o.order_date, 'YYYY-MM-DD') AS order_date, c.name AS customer_name,
+			SUM(oi.quantity * oi.unit_price) AS total
+		FROM orders o
+		JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+		JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+		WHERE ${conditions.join(" AND ")}
+		GROUP BY o.order_id, o.order_date, c.name
+		ORDER BY o.order_date, o.order_id
+		LIMIT $${params.length}`,
+	params,
+);
+```
+
+**The matrix test that catches it** is the existing first `it(...)` in `test/tenant-isolation.test.ts` ("a new order created by one company is invisible to another"): it seeds two companies, counts each company's orders before and after `acme` creates one, and asserts only `acme`'s count goes up. With `forTenant` skipped, `app.tenant_id` is never set, so RLS fails closed (`org_id = NULL` is never true) and `list_orders` returns `0` rows for *every* company — `expect(...).toBe(acmeBefore + 1)` fails (`0` vs `1`).
+
+**Revert:** put the `forTenant` wrapper back.
+
+**Confirmed run result:** "All green — `5 passed (5)`, `17 passed (17)` — bugs 1 and 2 are both fully planted, caught, and reverted."
+
+### Bug 3 — a tool query with no `org_id` in its `WHERE` clause, still run inside `forTenant`
+
+This is the README's required third bug: one RLS silently covers for, so the data matrix (a behavioral test) can't tell it apart from a correctly written query — a separate check of the query text itself is needed.
+
+**Plant it.** In `src/index.ts`'s `BUSINESS_QUESTIONS`, `customer_count` goes from:
+
+```ts
+customer_count: {
+	description: "The total number of customers.",
+	sql: `SELECT count(*) AS customer_count FROM customers WHERE org_id = $1`,
+},
+```
+
+to a version with no real `org_id` filter, but one that still consumes `$1` so Postgres doesn't reject the call for a parameter-count mismatch:
+
+```ts
+customer_count: {
+	description: "The total number of customers.",
+	sql: `SELECT count(*) AS customer_count FROM customers WHERE $1::text IS NOT NULL`,
+},
+```
+
+**What that syntax actually does, in detail:** `$1::text` casts the bound parameter to `text`, so Postgres knows its type unambiguously (it has to resolve a type for `$1` from *somewhere*, since it's no longer compared against anything in the schema). `IS NOT NULL` is then always true for any real tenant ID that gets passed in — `identity.tenant` is never `null` — so this clause never actually excludes a single row based on `org_id`. The whole expression exists purely so Postgres sees `$1` referenced somewhere in the query text and accepts the call; it does no real filtering at all. That's the precise shape of Bug 3: the SQL *looks* like it has a `WHERE` clause, and it does consume its parameter, but nothing in it scopes the result to one company — the only thing doing that today is the RLS policy underneath, set by `forTenant`.
+
+**The test proving the matrix can't catch it:**
+
+```ts
+it("customer_count still returns a correct, isolated answer — because RLS alone, not the query, enforces the boundary", async () => {
+	const acmeClient = await connectAsIdentity(acme);
+	const result = await acmeClient.callTool({
+		name: "answer_business_question",
+		arguments: { question: "customer_count" },
+	});
+	expect(result.isError).toBeFalsy();
+	const rows = (result.structuredContent as { rows: Array<{ customer_count: number }> }).rows;
+	expect(Number(rows[0].customer_count)).toBeGreaterThan(0);
+});
+```
+
+This should pass exactly as it did before the bug was planted: `forTenant` still sets `app.tenant_id`, and the `tenant_isolation` RLS policy still filters every row regardless of whether the SQL text itself mentions `org_id`. A behavioral test has no way to tell "this query filters by `org_id` on purpose" apart from "this query got lucky because RLS caught it anyway."
+
+**The separate query-level check that does catch it** — a static check of the SQL text, not a database test. New file `scripts/check-query-org-filter.ts`:
+
+```ts
+import { readFileSync } from "node:fs";
+
+// Catches what the data-matrix test structurally cannot: a query against a
+// business table that never mentions org_id, and would leak data the moment
+// RLS is ever misconfigured, bypassed, or removed — even though today, with
+// RLS correctly in place, its output looks perfectly correct.
+const source = readFileSync("src/index.ts", "utf8");
+const sqlStrings = [...source.matchAll(/sql:\s*`([^`]*)`/g)].map((m) => m[1]);
+
+const missing = sqlStrings.filter((sql) => !/org_id\s*=\s*\$1/.test(sql));
+
+if (missing.length > 0) {
+	console.error(`${missing.length} quer(y/ies) have no org_id filter:\n${missing.join("\n---\n")}`);
+	process.exit(1);
+}
+console.log(`All ${sqlStrings.length} business-table queries filter by org_id.`);
+```
+
+Added as a script in `package.json`:
+
+```json
+"check:query-filters": "tsx scripts/check-query-org-filter.ts"
+```
+
+Run with `npx tsx scripts/check-query-org-filter.ts`. It should fail and print the `customer_count` query as the offender, because `WHERE $1::text IS NOT NULL` doesn't match the `/org_id\s*=\s*\$1/` pattern the script looks for — catching exactly what the behavioral test missed.
+
+**Revert:** restore `WHERE org_id = $1` on `customer_count`, then run both `npm test` and `npx tsx scripts/check-query-org-filter.ts` again to confirm both are clean.
+
+**Status:** the test proving the matrix can't catch Bug 3 has been run and passes as expected. The static-check script's run, and the final revert-and-reconfirm, haven't been confirmed in this session yet — add those results once run.
+
+### Which check catches which bug (required for NOTES.md)
+
+| Bug | What's wrong | Caught by |
+| --- | --- | --- |
+| 1 — `WITH CHECK (true)` on `orders`' policy | Write-side RLS check disabled; any company can insert rows under another company's `org_id` | The data matrix test (`a company cannot insert a row claiming another company's org_id`) |
+| 2 — `list_orders` query bypasses `forTenant` | `app.tenant_id` never set, so RLS fails closed and the tool returns 0 rows for everyone | The data matrix test (`a new order created by one company is invisible to another`) |
+| 3 — `customer_count`'s SQL has no `org_id` filter | The query itself doesn't scope by tenant; only RLS (via `forTenant`) keeps the answer correct today | **Not** the data matrix (RLS masks it, so the behavioral test still passes) — only the static query-text check, `scripts/check-query-org-filter.ts` |
+
+## ⚠️ GAP (found live-testing in Prompt 7, not a planted bug): no way to look up a customer's numeric ID by name
+
+While testing `create_order` for real in Claude against the deployed production server, asking it to "create an order for customer Akbar Muhammad" failed — not with an error, but with Claude correctly refusing to guess:
+
+> "I can create the order, but I first need to verify Akbar Muhammad's customer ID. ... The current database tools don't expose a direct customer-name lookup, so I don't want to risk assigning the order to the wrong customer. No order has been created yet."
+
+**Why this happens:** `create_order`'s `customerId` input must be a numeric ID (`z.string().regex(/^\d+$/, ...)`), but no tool in this server returns that ID by name:
+
+- `list_orders` returns `customerName` in its results, but never the underlying `customer_id`.
+- There's no `list_customers` / `find_customer` tool at all.
+- `list_company_members` looks like it might help, but it's unrelated — it lists your company's staff accounts (admins/members), not customers.
+
+So a caller who only knows a customer's name has no safe, built-in way to get their numeric ID — the model did the right thing by refusing to guess rather than risk assigning the order to the wrong person.
+
+**Workaround used for testing:** looked up the ID directly in Neon:
+
+```sql
+SELECT customer_id, name FROM customers WHERE org_id = '<org_id>' AND name = 'Akbar Muhammad';
+```
+
+then passed that ID to Claude explicitly.
+
+**This is a real usability/design gap in this step's tool set, not a bug in the RLS/tenancy work** — nothing here is unsafe or leaks across companies. It's worth fixing in a future step by adding a proper customer lookup tool (e.g. `find_customer({ name })` returning `customerId`), but that's out of scope for step 06's prompts.
+
+## Reflection
+
+What I learned: understand RLS was little challenging ,  I made couple of mistakes when applying the migrations 
+
+What was hard, and how I got past it: some tsx syntax and sql commands were hard. 
+
+What I will learn next on my own: some brush up on sql and ts. 

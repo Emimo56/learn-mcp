@@ -9,7 +9,8 @@
     "deploy": "cf deploy",
     "typecheck": "cf workers types && tsc",
     "db:migrate": "tsx --env-file=.dev.vars scripts/migrate.ts",
-    "seed:my-company": "tsx --env-file=.dev.vars scripts/seed-my-company.ts"
+    "seed:my-company": "tsx --env-file=.dev.vars scripts/seed-my-company.ts",
+    "check:query-filters": "tsx scripts/check-query-org-filter.ts"
   },
   "dependencies": {
     "@better-auth/cimd": "^1.7.30",

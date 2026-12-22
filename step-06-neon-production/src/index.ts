@@ -287,8 +287,10 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 		async ({ question }) => {
 			const pool = getPool(env);
 			const { flatSql, normalizedSql } = COMPARISONS[question as keyof typeof COMPARISONS];
+			// staging.flat_sales predates multi-tenancy and has no org_id or policy.
 			const flatRes = await pool.query(flatSql);
-			const normalizedRes = await pool.query(normalizedSql, [identity.tenant]);
+			const normalizedRes = await forTenant(pool, identity.tenant, (client) =>
+				client.query(normalizedSql, [identity.tenant]));
 			const flatResult = flatRes.rows[0]?.value == null ? null : Number(flatRes.rows[0].value);
 			const normalizedResult = normalizedRes.rows[0]?.value == null ? null : Number(normalizedRes.rows[0].value);
 			const differs = flatResult !== normalizedResult;
@@ -376,18 +378,19 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			}
 			params.push(limit);
 
-			const { rows } = await pool.query(
-				`SELECT o.order_id, to_char(o.order_date, 'YYYY-MM-DD') AS order_date, c.name AS customer_name,
-						SUM(oi.quantity * oi.unit_price) AS total
-					FROM orders o
-					JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
-					JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
-					WHERE ${conditions.join(" AND ")}
-					GROUP BY o.order_id, o.order_date, c.name
-					ORDER BY o.order_date, o.order_id
-					LIMIT $${params.length}`,
-				params,
-			);
+			const { rows } = await forTenant(pool, identity.tenant, (client) =>
+				client.query(
+					`SELECT o.order_id, to_char(o.order_date, 'YYYY-MM-DD') AS order_date, c.name AS customer_name,
+							SUM(oi.quantity * oi.unit_price) AS total
+						FROM orders o
+						JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+						JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+						WHERE ${conditions.join(" AND ")}
+						GROUP BY o.order_id, o.order_date, c.name
+						ORDER BY o.order_date, o.order_id
+						LIMIT $${params.length}`,
+					params,
+				));
 
 			const orders = rows.map((r) => ({
 				orderId: String(r.order_id),
@@ -442,7 +445,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 				? { sql: BUSINESS_QUESTIONS.top_products.sql, labelCol: "name", totalCol: "revenue" }
 				: { sql: BUSINESS_QUESTIONS.best_customers.sql, labelCol: "name", totalCol: "total_spent" };
 
-			const { rows } = await pool.query(sql, [identity.tenant]);
+			const { rows } = await forTenant(pool, identity.tenant, (client) => client.query(sql, [identity.tenant]));
 			const summary = rows.map((r) => ({ label: String(r[labelCol]), total: Number(r[totalCol]) }));
 
 			return {
@@ -481,7 +484,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			const client = await pool.connect();
 			try {
 				await client.query("BEGIN");
-
+				await client.query("SELECT set_config('app.tenant_id', $1, true)", [identity.tenant]);
 				// Same "not found" wording whether the row is missing or belongs
 				// to another company (lesson 19.10) — neither case tells the
 				// caller which it was.
