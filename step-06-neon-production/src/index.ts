@@ -7,6 +7,7 @@ import { z } from "zod";
 import { createAuth } from "./auth";
 import { consentPage, signInPage } from "./pages";
 import { getPool } from "./db";
+import { forTenant } from "./tenant";
 
 /** The signed-in caller's identity, as Prompt 5's /mcp route verified it. */
 interface Identity {
@@ -250,7 +251,10 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 		async ({ question }) => {
 			const pool = getPool(env);
 			const { sql } = BUSINESS_QUESTIONS[question as keyof typeof BUSINESS_QUESTIONS];
-			const { rows } = await pool.query(sql, [identity.tenant]);
+			const rows = await forTenant(pool, identity.tenant, async (client) => {
+				const { rows } = await client.query(sql, [identity.tenant]);
+				return rows;
+			});
 			const summary = rows
 				.map((row) => Object.entries(row).map(([key, value]) => `${key}: ${value}`).join(", "))
 				.join("\n");
@@ -298,6 +302,249 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 				}],
 				structuredContent: { question, flatResult, normalizedResult, differs },
 			};
+		},
+	);
+
+	server.registerTool(
+		"list_orders",
+		{
+			title: "List orders",
+			description:
+				"List your company's orders, newest first, with optional filters (date range, customer, product). " +
+				"Returns one page at a time — pass the returned cursor back as `cursor` to get the next page.",
+			inputSchema: z.object({
+				dateFrom: z.string().optional(),
+				dateTo: z.string().optional(),
+				customerId: z.string().optional(),
+				productId: z.string().optional(),
+				limit: z.number().int().min(1).max(50).default(20),
+				cursor: z.string().optional(),
+			}),
+			outputSchema: z.object({
+				orders: z.array(z.object({
+					orderId: z.string(),
+					orderDate: z.string(),
+					customerName: z.string(),
+					total: z.number(),
+				})),
+				nextCursor: z.string().nullable(),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ dateFrom, dateTo, customerId, productId, limit, cursor }) => {
+			const pool = getPool(env);
+
+			// Decode the opaque cursor back into the (order_date, order_id) pair
+			// it encodes. No cursor on the first call.
+			let after: { date: string; id: string } | undefined;
+			if (cursor) {
+				try {
+					after = JSON.parse(atob(cursor));
+				} catch {
+					return {
+						isError: true,
+						content: [{ type: "text", text: "That cursor isn't valid. Start again with no cursor." }],
+					};
+				}
+			}
+
+			// Build the WHERE clause and its parameters together, so every
+			// value stays a bound parameter — never string-concatenated into SQL.
+			const conditions: string[] = ["o.org_id = $1"];
+			const params: unknown[] = [identity.tenant];
+			if (dateFrom) {
+				params.push(dateFrom);
+				conditions.push(`o.order_date >= $${params.length}`);
+			}
+			if (dateTo) {
+				params.push(dateTo);
+				conditions.push(`o.order_date <= $${params.length}`);
+			}
+			if (customerId) {
+				params.push(customerId);
+				conditions.push(`o.customer_id = $${params.length}`);
+			}
+			if (productId) {
+				params.push(productId);
+				conditions.push(
+					`EXISTS (SELECT 1 FROM order_items oi2 WHERE oi2.org_id = o.org_id AND oi2.order_id = o.order_id AND oi2.product_id = $${params.length})`,
+				);
+			}
+			if (after) {
+				params.push(after.date, after.id);
+				conditions.push(`(o.order_date, o.order_id) > ($${params.length - 1}, $${params.length})`);
+			}
+			params.push(limit);
+
+			const { rows } = await pool.query(
+				`SELECT o.order_id, to_char(o.order_date, 'YYYY-MM-DD') AS order_date, c.name AS customer_name,
+						SUM(oi.quantity * oi.unit_price) AS total
+					FROM orders o
+					JOIN customers c ON c.org_id = o.org_id AND c.customer_id = o.customer_id
+					JOIN order_items oi ON oi.org_id = o.org_id AND oi.order_id = o.order_id
+					WHERE ${conditions.join(" AND ")}
+					GROUP BY o.order_id, o.order_date, c.name
+					ORDER BY o.order_date, o.order_id
+					LIMIT $${params.length}`,
+				params,
+			);
+
+			const orders = rows.map((r) => ({
+				orderId: String(r.order_id),
+				orderDate: r.order_date,
+				customerName: r.customer_name,
+				total: Number(r.total),
+			}));
+
+			// A full page means there might be more; encode the last row's sort
+			// key as the next cursor. A short page means we hit the end.
+			const last = orders.at(-1);
+			const nextCursor = orders.length === limit && last
+				? btoa(JSON.stringify({ date: last.orderDate, id: last.orderId }))
+				: null;
+
+			return {
+				content: [{
+					type: "text",
+					text: `${orders.length} order(s):\n${orders
+						.map((o) => `- ${o.orderId} (${o.orderDate}) ${o.customerName}: ${o.total}`)
+						.join("\n")}` + (nextCursor ? "\n(more available — pass nextCursor to continue)" : ""),
+				}],
+				structuredContent: { orders, nextCursor },
+			};
+		},
+	);
+
+	server.registerTool(
+		"get_sales_summary",
+		{
+			title: "Get a sales summary",
+			description:
+				"Totals grouped by month, product or customer. Use this for a quick overview — " +
+				"use list_orders instead when you need to see individual orders.",
+			inputSchema: z.object({
+				groupBy: z.enum(["month", "product", "customer"]),
+			}),
+			outputSchema: z.object({
+				groupBy: z.string(),
+				summary: z.array(z.object({ label: z.string(), total: z.number() })),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async ({ groupBy }) => {
+			const pool = getPool(env);
+
+			// Each business question names its columns differently, so map each
+			// one onto the same { label, total } shape the output schema promises.
+			const { sql, labelCol, totalCol } = groupBy === "month"
+				? { sql: BUSINESS_QUESTIONS.monthly_revenue.sql, labelCol: "month", totalCol: "revenue" }
+				: groupBy === "product"
+				? { sql: BUSINESS_QUESTIONS.top_products.sql, labelCol: "name", totalCol: "revenue" }
+				: { sql: BUSINESS_QUESTIONS.best_customers.sql, labelCol: "name", totalCol: "total_spent" };
+
+			const { rows } = await pool.query(sql, [identity.tenant]);
+			const summary = rows.map((r) => ({ label: String(r[labelCol]), total: Number(r[totalCol]) }));
+
+			return {
+				content: [{
+					type: "text",
+					text: `By ${groupBy}:\n${summary.map((s) => `- ${s.label}: ${s.total}`).join("\n")}`,
+				}],
+				structuredContent: { groupBy, summary },
+			};
+		},
+	);
+
+	server.registerTool(
+		"create_order",
+		{
+			title: "Create an order",
+			description:
+				"Create a new order for one of your company's customers. Each item's price is copied from the " +
+				"product's current price at the moment the order is placed, so later price changes never alter it.",
+			inputSchema: z.object({
+				customerId: z.string().regex(/^\d+$/, "customerId must be a numeric id"),
+				items: z.array(z.object({
+					productId: z.string().regex(/^\d+$/, "productId must be a numeric id"),
+					quantity: z.number().int().min(1),
+				})).min(1),
+			}),
+			outputSchema: z.object({
+				orderId: z.string(),
+				orderDate: z.string(),
+				total: z.number(),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		},
+		async ({ customerId, items }) => {
+			const pool = getPool(env);
+			const client = await pool.connect();
+			try {
+				await client.query("BEGIN");
+
+				// Same "not found" wording whether the row is missing or belongs
+				// to another company (lesson 19.10) — neither case tells the
+				// caller which it was.
+				const customerCheck = await client.query(
+					"SELECT 1 FROM customers WHERE org_id = $1 AND customer_id = $2",
+					[identity.tenant, customerId],
+				);
+				if (customerCheck.rowCount === 0) {
+					await client.query("ROLLBACK");
+					return { isError: true, content: [{ type: "text", text: `Customer ${customerId} was not found.` }] };
+				}
+
+				// Look up every product's CURRENT price in one query, scoped to
+				// this company, then copy each into the order line below — the
+				// price is never looked up again after this point.
+				const productIds = items.map((item) => item.productId);
+				const productRows = await client.query<{ product_id: string; price: string }>(
+					"SELECT product_id, price FROM products WHERE org_id = $1 AND product_id = ANY($2::bigint[])",
+					[identity.tenant, productIds],
+				);
+				const priceByProductId = new Map(productRows.rows.map((r) => [r.product_id, r.price]));
+				const missing = productIds.filter((id) => !priceByProductId.has(id));
+				if (missing.length > 0) {
+					await client.query("ROLLBACK");
+					return {
+						isError: true,
+						content: [{ type: "text", text: `Product(s) ${missing.join(", ")} were not found.` }],
+					};
+				}
+
+				const orderResult = await client.query<{ order_id: string; order_date: string }>(
+					"INSERT INTO orders (org_id, customer_id, order_date) VALUES ($1, $2, CURRENT_DATE) " +
+						"RETURNING order_id, to_char(order_date, 'YYYY-MM-DD') AS order_date",
+					[identity.tenant, customerId],
+				);
+				const { order_id: orderId, order_date: orderDate } = orderResult.rows[0];
+
+				let total = 0;
+				for (const item of items) {
+					const price = Number(priceByProductId.get(item.productId));
+					await client.query(
+						"INSERT INTO order_items (org_id, order_id, product_id, quantity, unit_price) VALUES ($1, $2, $3, $4, $5)",
+						[identity.tenant, orderId, item.productId, item.quantity, price],
+					);
+					total += price * item.quantity;
+				}
+
+				await client.query("COMMIT");
+				return {
+					content: [{ type: "text", text: `Created order ${orderId} (${orderDate}) for ${total.toFixed(2)}.` }],
+					structuredContent: { orderId, orderDate, total },
+				};
+			} catch {
+				// Nothing is left half-written: either every insert above
+				// committed, or this rolls all of them back together.
+				await client.query("ROLLBACK").catch(() => {});
+				return {
+					isError: true,
+					content: [{ type: "text", text: "Could not create the order. Nothing was saved." }],
+				};
+			} finally {
+				client.release();
+			}
 		},
 	);
 

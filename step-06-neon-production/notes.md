@@ -102,3 +102,179 @@ CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://step06_con
 ```
 
 Same connector role and dev-branch host as `CONNECTOR_DATABASE_URL`, just read through a different, Cloudflare-specific variable name. Once that was actually saved with content (first attempt left the file empty), `npm test` passed: 4 test files, 15 tests.
+
+## `list_orders` (prompt 4): why `z.string()` for dates, and why `.optional()`
+
+**Why `z.string()` instead of a date type:**
+
+- MCP tool inputs come in as JSON from the model — JSON has no native date type, only strings, numbers, booleans, objects, arrays.
+- So the model sends something like `"2026-03-01"`, and Zod validates it as a string. Postgres then casts that string to its `date`/`timestamp` column type when the query runs (`o.order_date >= $2`) — the cast happens in SQL, not in TypeScript.
+
+**Why `.optional()`:**
+
+- `dateFrom`/`dateTo` are filters, not required facts about an order — a caller should be able to ask "show me all orders" with no date range at all.
+- `.optional()` lets the field be left out of the tool call entirely. Without it, Zod would reject any call that didn't include `dateFrom` and `dateTo`, forcing every single-filter or no-filter request to fail validation.
+- That's also why the code only adds the `o.order_date >= $N` condition `if (dateFrom)` — an omitted filter should mean "don't narrow by this," not "error."
+
+**Why `nextCursor` is `.nullable()` instead of `.optional()`:**
+
+- `nextCursor` always has some value in the response — the tool never leaves it out. The question is only what that value means: "here's more" (a string) or "that was everything" (`null`).
+- `.nullable()` means the field is always present, but its value may explicitly be `null`. `.optional()` would mean the field can be missing from the object entirely — a different thing.
+- Sending an explicit `null` is clearer for the model reading the result than omitting the field: "I checked, and there is no next page" vs. leaving the model to wonder whether `nextCursor` just wasn't included.
+- This matches the code: `nextCursor` is always set to either a cursor string or `null`, never skipped:
+
+```ts
+const nextCursor = orders.length === limit && last
+	? btoa(JSON.stringify({ date: last.orderDate, id: last.orderId }))
+	: null;
+```
+
+So: inputs that the caller may or may not supply → `.optional()` (like `dateFrom`). Outputs the tool always produces, where the value itself can meaningfully be "nothing" → `.nullable()` (like `nextCursor`).
+
+**`let after: { date: string; id: string } | undefined;`**
+
+- Declares a variable named `after`, typed as either an object `{ date: string; id: string }` or `undefined` — and leaves it unset (`undefined`) for now.
+- It stays `undefined` when there's no `cursor` (first page). It gets filled in with `{ date, id }` — decoded from the cursor — when there is one.
+- Later code checks `if (after) { ... }` to decide whether to add the pagination condition to the SQL query at all.
+
+**Why a semicolon between `date: string` and `id: string`, not a comma:**
+
+Looks like an object literal, but it's actually a type annotation, not a value — two different things with different separator rules:
+
+- Object literal (a value) — fields separated by commas: `{ date: "2026-03-01", id: "42" }`
+- Object type (a type annotation) — fields separated by semicolons (or newlines): `{ date: string; id: string }`
+
+In `let after: { date: string; id: string } | undefined;`, that `{ date: string; id: string }` describes the shape a value must have, not creating one — inline TypeScript object-type syntax, same rule as inside an `interface`:
+
+```ts
+interface Cursor {
+	date: string;
+	id: string;
+}
+```
+
+`{ date: string; id: string }` is literally that, just written inline instead of given a name.
+
+**What `atob` and `JSON.parse` do**
+
+`atob` ("ASCII to binary"):
+
+- A built-in JavaScript function that decodes a base64-encoded string back into its original plain text.
+- Base64 represents arbitrary text/bytes using only letters, digits, `+`, `/` and `=` — safe to pass around as an opaque token, with no spaces or special characters that could break a URL or JSON field.
+- The cursor handed back to the model was created with `btoa(JSON.stringify({ date, id }))` — `btoa` is the opposite of `atob`, encoding to base64. So `atob(cursor)` undoes that, turning the base64 string back into the plain JSON text it started as.
+
+`JSON.parse`:
+
+- Takes a JSON-formatted string and turns it into an actual JavaScript object you can use.
+- So if `atob(cursor)` produces the text `'{"date":"2026-03-01","id":"42"}'`, `JSON.parse(...)` on that text gives back the real object `{ date: "2026-03-01", id: "42" }` — assigned to `after`.
+
+Put together: `JSON.parse(atob(cursor))` is a two-step unwrap — base64 → JSON text → real object. `btoa(JSON.stringify(...))` earlier did the same thing in reverse to build the cursor in the first place.
+
+## Row-level security (prompt 6) — Step A1: `customers` table
+
+```sql
+ALTER TABLE customers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE customers FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON customers
+	USING (org_id = current_setting('app.tenant_id', true))
+	WITH CHECK (org_id = current_setting('app.tenant_id', true));
+```
+
+Observe: nothing yet — you haven't run it.
+
+Purpose:
+- `ENABLE ROW LEVEL SECURITY` turns the feature on for this table.
+- `FORCE ROW LEVEL SECURITY` makes the policy apply even to the table's owner (the migration role). Without it, your owner role would quietly skip the policy.
+- The policy has no `TO <role>` clause, so it binds every role, not just `step06_connector`.
+- `current_setting('app.tenant_id', true)` — the second `true` means "return `NULL` instead of erroring if it was never set," so an unconfigured connection just sees nothing, rather than crashing.
+
+## Row-level security (prompt 6) — Step A5: confirm `TRUNCATE` is revoked
+
+Migration `0003` already has this line:
+
+```sql
+REVOKE TRUNCATE ON customers, categories, products, orders, order_items FROM step06_connector;
+```
+
+Observe: nothing to add — just confirm it's there, covering all five tables (it already lists all five).
+
+Purpose: `TRUNCATE` ignores row-level security entirely (lesson 19.10) — a role that could `TRUNCATE` could wipe every company's rows at once, policies or no policies. Since `step06_connector` was created with `NOBYPASSRLS` and this `REVOKE`, it's now locked out of both bypass routes.
+
+## Row-level security (prompt 6) — Step A4: migration got skipped after editing an already-applied file
+
+Why it skipped: `scripts/migrate.ts` records each filename in a `schema_migrations` table the moment it succeeds. `0004_row_level_security.sql` was already recorded as applied back in Step A2 (when it only had the `customers` block). Adding more SQL to that same file afterward doesn't matter to the script — it only checks the filename, not the contents, so it sees `0004_row_level_security.sql` already in the table and skips it. The new `ALTER`/`CREATE POLICY` statements for the other four tables never ran.
+
+What to do: don't keep editing an already-applied migration file — that's the same reason you don't rewrite a published Git commit. Split the new statements into their own file instead.
+
+1. Open `0004_row_level_security.sql` and remove the blocks for `categories`, `products`, `orders`, `order_items` just added — leave only the original `customers` block.
+2. Create a new file `db/migrations/0005_row_level_security_remaining.sql` with exactly those four blocks.
+3. Run `npm run db:migrate` again.
+
+Observe: now it says `Applied 0005_row_level_security_remaining.sql` (and still skips `0001`–`0004`).
+
+Purpose: this also teaches the real migration discipline needed from here on: once a migration file has been applied anywhere (even a dev branch), treat it as frozen and add a new file for further changes — otherwise the `schema_migrations` history stops matching what's actually in the database.
+
+## Row-level security (prompt 6) — Step A6 (optional): verify all five tables
+
+In Neon Console SQL Editor (role doesn't matter for this one, it's just metadata):
+
+```sql
+SELECT relname, relrowsecurity, relforcerowsecurity
+FROM pg_class
+WHERE relname IN ('customers','categories','products','orders','order_items');
+```
+
+Observe: `relrowsecurity` and `relforcerowsecurity` should both be `t` for all 5 rows.
+
+Purpose: confirms nothing got missed across the two migration files before depending on it.
+
+## Row-level security (prompt 6) — Phase B, Step B1: `src/tenant.ts`
+
+```ts
+import type { Pool, PoolClient } from "pg";
+
+export async function forTenant<T>(
+	pool: Pool,
+	orgId: string,
+	fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+	const client = await pool.connect();
+	try {
+		await client.query("BEGIN");
+		await client.query("SELECT set_config('app.tenant_id', $1, true)", [orgId]);
+		const result = await fn(client);
+		await client.query("COMMIT");
+		return result;
+	} catch (err) {
+		await client.query("ROLLBACK").catch(() => {});
+		throw err;
+	} finally {
+		client.release();
+	}
+}
+```
+
+Observe: nothing yet — no tool calls this function.
+
+Purpose:
+- One function, one rule: every tool that touches business data opens a transaction, sets `app.tenant_id` from the verified company (`orgId`, never tool input), runs its queries, commits.
+- `set_config(..., true)` — the third argument `true` means "transaction-local": the setting is automatically cleared at `COMMIT`/`ROLLBACK`, so it can never leak into the next request that reuses this pooled connection (the exact bug lesson 19.9 warns about).
+- Centralizing this in one helper means no tool can forget it — change one place, every tool gets it.
+
+## `forTenant` explained: `pool.connect()` and `fn(client)`
+
+**`await pool.connect()`:** yes, this gets a connection from the pool. `pool` is a `pg.Pool` (a set of already-open connections to Postgres, managed by `pg`). `pool.connect()` checks out one connection from that pool and hands it to you as a `client`, exclusively, until `client.release()` is called. That's why this function uses `client.query(...)` from here on, not `pool.query(...)` — `pool.query` would grab a different, random connection from the pool for each call, so `BEGIN` / `set_config` / the actual queries / `COMMIT` could each land on a different physical connection, which breaks everything (the transaction and the tenant setting are both tied to one specific connection).
+
+**`const result = await fn(client)`:** `fn` is the third parameter, a function passed in when `forTenant` is called. It's how the caller's actual queries get run: `forTenant` doesn't know what SQL the tool wants to run (that's different for every tool), so it hands its open `client` to whatever function the caller supplied, lets that function run its queries on `client`, and waits for it to finish. Whatever that function returns becomes `result`, which `forTenant` then returns to the caller after committing.
+
+Concretely, in Step B2 it gets called like:
+
+```ts
+const rows = await forTenant(pool, identity.tenant, async (client) => {
+	const { rows } = await client.query(sql, [identity.tenant]);
+	return rows;
+});
+```
+
+Here `fn` is that `async (client) => {...}` arrow function. `forTenant` calls it, passes it the connected/transaction-ready `client`, and `result` ends up being `rows` — exactly what that arrow function returned.
