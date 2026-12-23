@@ -7,7 +7,7 @@ import { z } from "zod";
 import { createAuth } from "./auth";
 import { consentPage, signInPage } from "./pages";
 import { getPool } from "./db";
-import { forTenant } from "./tenant";
+import { forTenant, resolveTenant } from "./tenant";
 
 /** The signed-in caller's identity, as Prompt 5's /mcp route verified it. */
 interface Identity {
@@ -537,14 +537,9 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 					content: [{ type: "text", text: `Created order ${orderId} (${orderDate}) for ${total.toFixed(2)}.` }],
 					structuredContent: { orderId, orderDate, total },
 				};
-			} catch {
-				// Nothing is left half-written: either every insert above
-				// committed, or this rolls all of them back together.
+			} catch (err) {
 				await client.query("ROLLBACK").catch(() => {});
-				return {
-					isError: true,
-					content: [{ type: "text", text: "Could not create the order. Nothing was saved." }],
-				};
+				throw err;
 			} finally {
 				client.release();
 			}
@@ -601,12 +596,10 @@ export default {
 				// still-valid token can't be trusted for that (the Rashid scenario).
 				// Querying `member` fresh, on every call, is what actually catches
 				// a demotion or removal that happened after the token was issued.
-				const membership = await workerEnv.AUTH_DB.prepare(
-					"SELECT role FROM member WHERE organizationId = ? AND userId = ?",
-				)
-					.bind(tenant, userId)
-					.first<{ role: string }>();
-				if (!membership) {
+				
+				const tenantContext = await resolveTenant(workerEnv.AUTH_DB, { userId, orgId: tenant });
+
+				if (tenantContext === null) {
 					return new Response("You are no longer a member of this company.", { status: 403 });
 				}
 
@@ -614,7 +607,7 @@ export default {
 					token: typeof claims.jti === "string" ? claims.jti : "",
 					clientId: typeof claims.aud === "string" ? claims.aud : "",
 					scopes: typeof claims.scope === "string" ? claims.scope.split(" ") : [],
-					extra: { userId, tenant, role: membership.role },
+					extra: { userId, tenant, role: tenantContext.role },
 				};
 				return handler.fetch(verifiedRequest, { authInfo });
 			}, { resource })(request);

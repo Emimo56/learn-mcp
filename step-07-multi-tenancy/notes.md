@@ -56,3 +56,20 @@ Two mistakes hit along the way, worth remembering:
 At request time the Worker never talks to Neon directly — it asks Hyperdrive (bound via the id in `cloudflare.config.ts`), which pools the connection and forwards it to Neon's step-07 branch as `step06_connector`.
 
 **Self-check — how much of the original three-bullet understanding was right: ~85%.** The two bullets about Hyperdrive sitting in front for pooling, and its returned id going into the config, were fully correct. The one gap: it's not the *same* connection string copied into both `.dev.vars` and `.env.local` — that mismatch (see Part 3 above) is exactly what caused the RLS bypass and the failed tenant-isolation tests.
+
+## Prompt 2 — the tenancy decision record (`TENANCY.md`)
+
+Read Neon's [multitenancy guide](https://neon.com/docs/guides/multitenancy) and book lesson [19.7](https://agentfactory.panaversity.org/building-ai-workers/business-data-and-retrieval/three-ways-to-keep-data-apart/) (plus 18.14 and 19.12 for the context-plan and testing sections), compared the three isolation models, and wrote the decision: shared schema + RLS stays the default for every company; a dedicated Neon project is reserved for an enterprise tier, only for a reason that can be written down (region requirement, scale, independent backups). No case favours schema-per-tenant over the other two.
+
+**Checking the "every place this server touches company data" table against the actual code turned up three corrections to the first draft:**
+
+1. `describe_schema` doesn't touch any store at all — it returns a hardcoded `SCHEMA_DESCRIPTION` constant. (First draft wrongly said it used `forTenant()`.)
+2. `compare_designs` has a real scoping gap: its normalized-table query goes through `forTenant()`, but its `staging.flat_sales` query is completely unscoped — that table has no `org_id` column at all, so it can't be. Decision: remove this tool in prompt 3, since a tool that returns identical results regardless of company is inconsistent with a multi-tenant server, even though `flat_sales` holds demo data rather than another company's real rows.
+3. `create_order` doesn't call `forTenant()` either — it opens its own `pool.connect()`/`BEGIN`/`set_config('app.tenant_id', ...)` directly, since it needs one connection across several statements before `COMMIT`. Decision: move it onto `forTenant()` in prompt 3/4 so every tenant transaction goes through one place.
+
+**Three smaller open points added to the plan, all checked against the code and confirmed accurate:**
+- `resolveTenant()` (the planned tenant module) needs to be `async`, because today's role lookup is a D1 call (`workerEnv.AUTH_DB.prepare(...).first()`).
+- `tier` defaults to `"shared"` until prompt 4 adds the real `tenants` table — nothing in the codebase has a `tier` concept yet.
+- The three negative tests prompt 3 asks for (removed member, demoted admin, a tool argument naming another company) genuinely don't exist yet: today's tests build identity directly via `connectAsIdentity()`, bypassing the `/mcp` route's live D1 recheck entirely, and no tool even accepts an org ID as input to test against.
+
+No code was changed in this prompt — `TENANCY.md` is the plan prompt 3 onward implements.
