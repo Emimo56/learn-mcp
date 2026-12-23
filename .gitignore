@@ -30,3 +30,4 @@ __pycache__/
 LOCAL-TESTING.md
 LEARNING-QUESTIONS.md
 step-03-resources-and-prompts/LOCAL-TESTING-step-03.md
+step-07-multi-tenancy/env.local
