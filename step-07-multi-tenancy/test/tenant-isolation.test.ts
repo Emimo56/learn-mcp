@@ -32,6 +32,13 @@ async function firstCustomerAndProduct(pool: Pool, tenant: string) {
 	});
 }
 
+async function orderCountFor(pool: Pool, tenant: string, customerId: string) {
+	return await forTenant(pool, tenant, async (client) => {
+		const result = await client.query<{ count: string }>("SELECT COUNT(*) FROM orders WHERE customer_id = $1", [customerId]);
+		return Number(result.rows[0].count);
+	});
+}
+
 
 describe("tenant isolation data matrix", () => {
     it("a new order created by one company is invisible to another", async () => {
@@ -43,25 +50,42 @@ describe("tenant isolation data matrix", () => {
     		const acmeClient = await connectAsIdentity(acme);
     		const betaClient = await connectAsIdentity(beta);
 
-    		const countFor = async (client: Client, customerId: string) => {
-    			const result = await client.callTool({
-    				name: "list_orders",
-    				arguments: { customerId, limit: 50 },
-    			});
-    			return (result.structuredContent as { orders: unknown[] }).orders.length;
-    		};
-
-    		const acmeBefore = await countFor(acmeClient, acmeIds.customerId);
-    		const betaBefore = await countFor(betaClient, betaIds.customerId);
+    		// Counted directly against the database, not through list_orders: that
+    		// tool caps a page at 50, and these companies' seeded data has grown
+    		// past that over many bootcamp sessions, so a capped count can never
+    		// prove "+1" once the real total exceeds the cap.
+    		const acmeBefore = await orderCountFor(pool, acme.tenant, acmeIds.customerId);
+    		const betaBefore = await orderCountFor(pool, beta.tenant, betaIds.customerId);
 
     		const created = await acmeClient.callTool({
     			name: "create_order",
     			arguments: { customerId: acmeIds.customerId, items: [{ productId: acmeIds.productId, quantity: 1 }] },
     		});
     		expect(created.isError).toBeFalsy();
+    		const createdOrderId = (created.structuredContent as { orderId: string }).orderId;
 
-    		expect(await countFor(acmeClient, acmeIds.customerId)).toBe(acmeBefore + 1);
-    		expect(await countFor(betaClient, betaIds.customerId)).toBe(betaBefore);
+    		try {
+    			expect(await orderCountFor(pool, acme.tenant, acmeIds.customerId)).toBe(acmeBefore + 1);
+    			expect(await orderCountFor(pool, beta.tenant, betaIds.customerId)).toBe(betaBefore);
+
+    			// The isolation claim this test is actually about: beta's own
+    			// list_orders call, scoped to beta's own customer, can never surface
+    			// the order acme just created.
+    			const betaResult = await betaClient.callTool({
+    				name: "list_orders",
+    				arguments: { customerId: betaIds.customerId, limit: 50 },
+    			});
+    			const betaOrderIds = (betaResult.structuredContent as { orders: Array<{ orderId: string }> }).orders.map((o) => o.orderId);
+    			expect(betaOrderIds).not.toContain(createdOrderId);
+    		} finally {
+    			// Clean up the order this test creates, so it stops growing acme's
+    			// count on every future run — the actual cause of this test's past
+    			// flakiness, once that count crossed list_orders's page cap.
+    			await forTenant(pool, acme.tenant, (client) =>
+    				client.query("DELETE FROM order_items WHERE order_id = $1", [createdOrderId]));
+    			await forTenant(pool, acme.tenant, (client) =>
+    				client.query("DELETE FROM orders WHERE order_id = $1", [createdOrderId]));
+    		}
     	} finally {
     		await pool.end().catch(() => {});
     	}
@@ -104,6 +128,25 @@ describe("tenant isolation data matrix", () => {
    	expect(result.isError).toBeFalsy();
    	const rows = (result.structuredContent as { rows: Array<{ customer_count: number }> }).rows;
    	expect(Number(rows[0].customer_count)).toBeGreaterThan(0);
+   });
+
+   it("create_order refuses a customerId that belongs to another company", async () => {
+   	const pool = new Pool({ connectionString: env.HYPERDRIVE.connectionString });
+   	try {
+   		const betaIds = await firstCustomerAndProduct(pool, beta.tenant);
+   		const acmeIds = await firstCustomerAndProduct(pool, acme.tenant);
+
+   		const acmeClient = await connectAsIdentity(acme);
+   		const result = await acmeClient.callTool({
+   			name: "create_order",
+   			arguments: { customerId: betaIds.customerId, items: [{ productId: acmeIds.productId, quantity: 1 }] },
+   		});
+
+   		expect(result.isError).toBe(true);
+   		expect((result.content as Array<{ text: string }>)[0].text).toBe(`Customer ${betaIds.customerId} was not found.`);
+   	} finally {
+   		await pool.end().catch(() => {});
+   	}
    });
 });
 

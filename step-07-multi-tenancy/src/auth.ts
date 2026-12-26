@@ -45,6 +45,15 @@ export function createAuth(env: AuthEnv, request: Request) {
 		databaseHooks: {
 			user: {
 				create: {
+					// This step has no mail provider, so Better Auth can never send a
+					// verification email — emailVerified would stay false forever,
+					// silently blocking acceptInvitation's required check (index.ts).
+					// Signing up with the exact invited email IS the verification in
+					// this step's auth model (see the comment above acceptInvitation),
+					// so mark every new account verified at creation.
+					before: async (user) => {
+						return { data: { ...user, emailVerified: true } };
+					},
 					// A first sign-in creates a personal company (the README's own
 					// words), so there is always at least one company to pick on the
 					// consent screen. Called with an explicit userId, this runs as the

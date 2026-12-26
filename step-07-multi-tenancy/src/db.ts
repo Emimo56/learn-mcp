@@ -5,25 +5,24 @@ type DbEnv = {
 	DATABASE_URL?: string;
 };
 
-let pool: Pool | undefined;
+const pools = new Map<string, Pool>();
+
+function getCachedPool(connectionString: string): Pool {
+	let pool = pools.get(connectionString);
+	if(!pool) {
+		pool = new Pool({connectionString});
+		pool.on("error", (err) => {
+			console.error("Unexpected error on idle Neon client", err);
+		});
+		pools.set(connectionString, pool);
+	}
+	return pool;
+}
 
 export function getPool(env: DbEnv): Pool {
-	if (!pool) {
-		// Prefer Hyperdrive's pooled connection; DATABASE_URL is only a
-		// fallback for local dev without the binding simulated. The Worker
-		// never holds its own raw connection string once Hyperdrive is wired.
 		const connectionString = env.HYPERDRIVE?.connectionString ?? env.DATABASE_URL;
 		if (!connectionString) {
 			throw new Error("No database connection available: neither HYPERDRIVE nor DATABASE_URL is bound.");
 		}
-
-		// No `max` set: pg.Pool defaults to 10 connections, and Neon's free
-		// tier caps concurrent connections too. Leaving the default for now;
-		// revisit only if real traffic actually hits that ceiling.
-		pool = new Pool({ connectionString });
-		pool.on("error", (err) => {
-			console.error("Unexpected error on idle Neon client", err);
-		});
-	}
-	return pool;
+	return getCachedPool(connectionString);
 }

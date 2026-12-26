@@ -22,6 +22,21 @@ export default defineConfig({
 				// CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE in
 				// .env.local (not .dev.vars — Cloudflare's own convention for this).
 			}),
+			HYPERDRIVE_ENTERPRISE_ACME: bindings.hyperdrive({
+				// UUID Cloudflare assigned to the dedicated org-acme-enterprise
+				// Hyperdrive config (prompt 4, task 5), pointed at the separate
+				// step-07-enterprise-acme Neon branch.
+				id: "d17132881dac4e029b123cccfb8325f1",
+				// Local dev needs its own local-simulation env var, same convention
+				// as HYPERDRIVE above: CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE_ACME
+				// in .env.local.
+			}),
+			SETTINGS_KV: bindings.kv({
+				// ID Cloudflare assigned to the learn-mcp-step-07-settings KV
+				// namespace (prompt 5, task 3), caching get_company_settings
+				// under tenantKey(ctx, "settings").
+				id: "d637992a100642e0962aa96cecf5ce9c",
+			}),
 		},
 	},
 });

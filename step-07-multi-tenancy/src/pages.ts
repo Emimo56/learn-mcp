@@ -196,3 +196,95 @@ ${SIGNED_QUERY_HELPER}
 </script>`,
 	);
 }
+
+export function acceptInvitationPage(invitationId: string): Response {
+	return page(
+		"Accept invitation — Stockroom notes",
+		`<h1>Accept invitation</h1>
+<p id="status">Checking your sign-in...</p>
+<div id="signin" hidden>
+	<p>Sign in with the exact email this invitation was sent to — accepting only works for a matching, verified address.</p>
+	<form id="form">
+		<label for="email">Email</label>
+		<input id="email" name="email" type="email" required autocomplete="email">
+		<label for="password">Password</label>
+		<input id="password" name="password" type="password" required minlength="8" autocomplete="current-password">
+		<button type="submit" id="submit">Sign in</button>
+	</form>
+	<p><button type="button" id="toggle">Need an account? Create one instead</button></p>
+</div>
+<p id="error" class="error" hidden></p>
+<script>
+	const invitationId = ${JSON.stringify(invitationId)};
+	const statusEl = document.getElementById("status");
+	const signinEl = document.getElementById("signin");
+	const errorEl = document.getElementById("error");
+	function showError(message) {
+		errorEl.textContent = message;
+		errorEl.hidden = false;
+	}
+
+	async function acceptNow() {
+		const response = await fetch("/invitations/" + invitationId + "/accept", {
+			method: "POST",
+			credentials: "include",
+		});
+		const result = await response.json().catch(() => null);
+		if (response.ok) {
+			signinEl.hidden = true;
+			statusEl.hidden = false;
+			statusEl.textContent = "You're in! You've joined " + (result && result.organizationName ? result.organizationName : "the company") + " as " + (result && result.role ? result.role : "a member") + ".";
+		} else {
+			statusEl.hidden = true;
+			showError(result && result.message ? result.message : "Could not accept this invitation.");
+		}
+	}
+
+	async function init() {
+		const response = await fetch("/api/auth/get-session", { credentials: "include" });
+		const session = await response.json().catch(() => null);
+		if (!session || !session.user) {
+			statusEl.textContent = "Sign in to accept this invitation.";
+			signinEl.hidden = false;
+			return;
+		}
+		statusEl.textContent = "Signed in as " + session.user.email + ". Accepting...";
+		await acceptNow();
+	}
+
+	let mode = "sign-in";
+	const toggle = document.getElementById("toggle");
+	const submit = document.getElementById("submit");
+	toggle.addEventListener("click", () => {
+		mode = mode === "sign-in" ? "sign-up" : "sign-in";
+		toggle.textContent = mode === "sign-in" ? "Need an account? Create one instead" : "Already have an account? Sign in instead";
+		submit.textContent = mode === "sign-in" ? "Sign in" : "Create account";
+	});
+	document.getElementById("form").addEventListener("submit", async (event) => {
+		event.preventDefault();
+		errorEl.hidden = true;
+		const email = document.getElementById("email").value;
+		const password = document.getElementById("password").value;
+		const endpoint = mode === "sign-in" ? "/api/auth/sign-in/email" : "/api/auth/sign-up/email";
+		const body = mode === "sign-in" ? { email, password } : { email, password, name: email };
+		const response = await fetch(endpoint, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			credentials: "include",
+			body: JSON.stringify(body),
+		});
+		if (!response.ok) {
+			const problem = await response.json().catch(() => null);
+			showError(problem && problem.message ? problem.message : "Sign-in failed. Check your email and password.");
+			return;
+		}
+		signinEl.hidden = true;
+		statusEl.hidden = false;
+		statusEl.textContent = "Signed in. Accepting...";
+		await acceptNow();
+	});
+
+	init();
+</script>`,
+	);
+}

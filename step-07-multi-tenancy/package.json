@@ -9,6 +9,7 @@
     "deploy": "cf deploy",
     "typecheck": "cf workers types && tsc",
     "db:migrate": "tsx --env-file=.dev.vars scripts/migrate.ts",
+    "db:migrate:all": "tsx --env-file=.dev.vars scripts/migrate-all-tenants.ts",
     "seed:my-company": "tsx --env-file=.dev.vars scripts/seed-my-company.ts",
     "check:query-filters": "tsx scripts/check-query-org-filter.ts"
   },

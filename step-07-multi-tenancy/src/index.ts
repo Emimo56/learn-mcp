@@ -5,9 +5,8 @@ import { requireMcpAuth } from "@better-auth/mcp";
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { createAuth } from "./auth";
-import { consentPage, signInPage } from "./pages";
-import { getPool } from "./db";
-import { forTenant, resolveTenant } from "./tenant";
+import { consentPage, signInPage, acceptInvitationPage } from "./pages";
+import { forTenant, resolveTenant, getPoolForOrg, tenantKey } from "./tenant";
 
 /** The signed-in caller's identity, as Prompt 5's /mcp route verified it. */
 interface Identity {
@@ -115,20 +114,6 @@ const BUSINESS_QUESTIONS = {
 	},
 } as const;
 
-const COMPARISONS = {
-	customer_count: {
-		flatSql: "SELECT count(DISTINCT customer_email) AS value FROM staging.flat_sales",
-		normalizedSql: "SELECT count(*) AS value FROM customers WHERE org_id = $1",
-	},
-	product_count: {
-		flatSql: "SELECT count(DISTINCT product_name) AS value FROM staging.flat_sales",
-		normalizedSql: "SELECT count(*) AS value FROM products WHERE org_id = $1",
-	},
-	total_revenue: {
-		flatSql: "SELECT SUM(quantity * unit_price) AS value FROM staging.flat_sales",
-		normalizedSql: "SELECT SUM(quantity * unit_price) AS value FROM order_items WHERE org_id = $1",
-	},
-} as const;
 
 function readIdentity(ctx: McpRequestContext): Identity {
 	const extra = ctx.authInfo?.extra;
@@ -191,7 +176,287 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			};
 		},
 	);
+	server.registerTool(
+		"list_my_companies",
+		{
+			title: "List my companies",
+			description:
+				"List every company your account belongs to. To work in a different company, reconnect to " +
+				"this server and pick it on the consent screen — no tool here switches which company you're in.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				companies: z.array(z.object({ id: z.string(), name: z.string(), role: z.string() })),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const { results } = await env.AUTH_DB.prepare(
+				"SELECT organization.id as id, organization.name as name, member.role as role " +
+					"FROM member JOIN organization ON organization.id = member.organizationId WHERE member.userId = ?",
+			)
+				.bind(identity.userId)
+				.all<{ id: string; name: string; role: string }>();
+			return {
+				content: [{
+					type: "text",
+					text:
+						`${results.length} compan${results.length === 1 ? "y" : "ies"}:\n` +
+						results.map((c) => `- ${c.name} (${c.role})`).join("\n") +
+						"\n\nTo switch, reconnect and pick a different one on the consent screen.",
+				}],
+				structuredContent: { companies: results },
+			};
+		},
+	);
 
+	server.registerTool(
+		"get_company_settings",
+		{
+			title: "Get company settings",
+			description: "Get your company's currency, fiscal year start month, and sales threshold.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				currency: z.string(),
+				fiscalYearStart: z.number(),
+				salesThreshold: z.number(),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const key = tenantKey({ orgId: identity.tenant }, "settings");
+
+			const cached = await env.SETTINGS_KV.get<{ currency: string; fiscalYearStart: number; salesThreshold: number }>(key, "json");
+			if (cached) {
+				return {
+					content: [{ type: "text", text: `Currency: ${cached.currency}, fiscal year starts month ${cached.fiscalYearStart}, sales threshold ${cached.salesThreshold}.` }],
+					structuredContent: cached,
+				};
+			}
+
+			const pool = await getPoolForOrg(env, identity.tenant);
+			const settings = await forTenant(pool, identity.tenant, async (client) => {
+				const { rows } = await client.query<{ currency: string; fiscal_year_start: number; sales_threshold: string }>(
+					"SELECT currency, fiscal_year_start, sales_threshold FROM company_settings WHERE org_id = $1",
+					[identity.tenant],
+				);
+				const row = rows[0];
+				return {
+					currency: row?.currency ?? "USD",
+					fiscalYearStart: row?.fiscal_year_start ?? 1,
+					salesThreshold: Number(row?.sales_threshold ?? 0),
+				};
+			});
+
+			await env.SETTINGS_KV.put(key, JSON.stringify(settings), { expirationTtl: 60 });
+
+			return {
+				content: [{ type: "text", text: `Currency: ${settings.currency}, fiscal year starts month ${settings.fiscalYearStart}, sales threshold ${settings.salesThreshold}.` }],
+				structuredContent: settings,
+			};
+		},
+	);
+
+   server.registerTool(
+	"update_company_settings",
+	{
+		title: "Update company settings",
+		description:
+			"Update your company's currency, fiscal year start month, and/or sales threshold. Admins only — " +
+			"a member calling this gets a clear error, not a partial or silent update.",
+		inputSchema: z
+			.object({
+				currency: z.string().length(3).optional(),
+				fiscalYearStart: z.number().int().min(1).max(12).optional(),
+				salesThreshold: z.number().min(0).optional(),
+			})
+			.refine((v) => v.currency !== undefined || v.fiscalYearStart !== undefined || v.salesThreshold !== undefined, {
+				message: "Provide at least one of currency, fiscalYearStart, or salesThreshold.",
+			}),
+		outputSchema: z.object({
+			currency: z.string(),
+			fiscalYearStart: z.number(),
+			salesThreshold: z.number(),
+		}),
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+	},
+	async ({ currency, fiscalYearStart, salesThreshold }) => {
+		if (identity.role !== "admin" && identity.role !== "owner") {
+			return {
+				isError: true,
+				content: [{ type: "text", text: "Only an admin can update company settings." }],
+			};
+		}
+
+		const pool = await getPoolForOrg(env, identity.tenant);
+		const settings = await forTenant(pool, identity.tenant, async (client) => {
+			const { rows } = await client.query<{ currency: string; fiscal_year_start: number; sales_threshold: string }>(
+				`INSERT INTO company_settings (org_id, currency, fiscal_year_start, sales_threshold)
+				 VALUES ($1, COALESCE($2, 'USD'), COALESCE($3, 1), COALESCE($4, 0))
+				 ON CONFLICT (org_id) DO UPDATE SET
+					 currency = COALESCE($2, company_settings.currency),
+					 fiscal_year_start = COALESCE($3, company_settings.fiscal_year_start),
+					 sales_threshold = COALESCE($4, company_settings.sales_threshold),
+					 updated_at = now()
+				 RETURNING currency, fiscal_year_start, sales_threshold`,
+				[identity.tenant, currency ?? null, fiscalYearStart ?? null, salesThreshold ?? null],
+			);
+			const row = rows[0];
+			return {
+				currency: row.currency,
+				fiscalYearStart: row.fiscal_year_start,
+				salesThreshold: Number(row.sales_threshold),
+			};
+		});
+
+		await env.SETTINGS_KV.delete(tenantKey({ orgId: identity.tenant }, "settings"));
+
+		return {
+			content: [{ type: "text", text: `Updated: currency ${settings.currency}, fiscal year starts month ${settings.fiscalYearStart}, sales threshold ${settings.salesThreshold}.` }],
+			structuredContent: settings,
+		};
+	},
+);
+
+	server.registerTool(
+		"invite_member",
+		{
+			title: "Invite a member",
+			description:
+				"Invite someone to your company by email, as a member or an admin. Admins only. The invitee " +
+				"accepts on a signed-in page of this server — no email is sent, so share the link yourself.",
+			inputSchema: z.object({
+				email: z.string().email(),
+				role: z.enum(["member", "admin"]),
+			}),
+			outputSchema: z.object({
+				invitationId: z.string(),
+				email: z.string(),
+				role: z.string(),
+				expiresAt: z.string(),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		},
+		async ({ email, role }) => {
+			if (identity.role !== "admin" && identity.role !== "owner") {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "Only an admin can invite a member." }],
+				};
+			}
+
+			const existingMember = await env.AUTH_DB.prepare(
+				"SELECT member.id FROM member JOIN user ON user.id = member.userId " +
+					"WHERE member.organizationId = ? AND user.email = ?",
+			)
+				.bind(identity.tenant, email)
+				.first();
+			if (existingMember) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: `${email} is already a member of this company.` }],
+				};
+			}
+
+			const existingInvite = await env.AUTH_DB.prepare(
+				"SELECT id, expiresAt FROM invitation WHERE organizationId = ? AND email = ? AND status = 'pending'",
+			)
+				.bind(identity.tenant, email)
+				.first<{ id: string; expiresAt: string }>();
+			if (existingInvite) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: `${email} already has a pending invitation (expires ${existingInvite.expiresAt}).` }],
+				};
+			}
+
+			const id = crypto.randomUUID();
+			const now = new Date();
+			const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+			await env.AUTH_DB.prepare(
+				"INSERT INTO invitation (id, organizationId, email, role, status, expiresAt, createdAt, inviterId) " +
+					"VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+			)
+				.bind(id, identity.tenant, email, role, expiresAt, now.toISOString(), identity.userId)
+				.run();
+
+			return {
+				content: [{
+					type: "text",
+					text: `Invited ${email} as ${role}. Invitation ID: ${id}. They accept by signing in to this server and visiting the invitation page — no email was sent, so share the link with them yourself. Expires ${expiresAt}.`,
+				}],
+				structuredContent: { invitationId: id, email, role, expiresAt },
+			};
+		},
+	);
+	server.registerTool(
+		"remove_member",
+		{
+			title: "Remove a member",
+			description:
+				"Remove someone from your company by email. Admins only. They lose access on their very next " +
+				"call — membership is re-checked live, never trusted from an old token.",
+			inputSchema: z.object({
+				email: z.string().email(),
+			}),
+			outputSchema: z.object({
+				removedEmail: z.string(),
+				removedRole: z.string(),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+		},
+		async ({ email }) => {
+			if (identity.role !== "admin" && identity.role !== "owner") {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "Only an admin can remove a member." }],
+				};
+			}
+
+			const target = await env.AUTH_DB.prepare(
+				"SELECT member.id as memberId, member.userId as userId, member.role as role " +
+					"FROM member JOIN user ON user.id = member.userId " +
+					"WHERE member.organizationId = ? AND user.email = ?",
+			)
+				.bind(identity.tenant, email)
+				.first<{ memberId: string; userId: string; role: string }>();
+
+			if (!target) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: `${email} is not a member of this company.` }],
+				};
+			}
+
+			if (target.userId === identity.userId) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "You can't remove yourself. Have another admin do it." }],
+				};
+			}
+
+			if (target.role === "owner") {
+				const { results } = await env.AUTH_DB.prepare(
+					"SELECT id FROM member WHERE organizationId = ? AND role = 'owner'",
+				)
+					.bind(identity.tenant)
+					.all();
+				if (results.length <= 1) {
+					return {
+						isError: true,
+						content: [{ type: "text", text: "Can't remove the only owner. Promote someone else first." }],
+					};
+				}
+			}
+
+			await env.AUTH_DB.prepare("DELETE FROM member WHERE id = ?").bind(target.memberId).run();
+
+			return {
+				content: [{ type: "text", text: `Removed ${email} (was ${target.role}). They'll lose access on their next call.` }],
+				structuredContent: { removedEmail: email, removedRole: target.role },
+			};
+		},
+	);
 	server.registerTool(
 		"describe_schema",
 		{
@@ -249,7 +514,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ question }) => {
-			const pool = getPool(env);
+            const pool = await getPoolForOrg(env, identity.tenant);
 			const { sql } = BUSINESS_QUESTIONS[question as keyof typeof BUSINESS_QUESTIONS];
 			const rows = await forTenant(pool, identity.tenant, async (client) => {
 				const { rows } = await client.query(sql, [identity.tenant]);
@@ -261,48 +526,6 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			return {
 				content: [{ type: "text", text: `${question} (${rows.length} row(s)):\n${summary}` }],
 				structuredContent: { question, rows },
-			};
-		},
-	);
-
-	server.registerTool(
-		"compare_designs",
-		{
-			title: "Compare the flat spreadsheet to the normalized design",
-			description:
-				"Run the same question against the original flat spreadsheet and the normalized tables, " +
-				"and report whether they differ. Use this to explain why normalization matters — " +
-				"use answer_business_question instead to actually answer a business question.",
-			inputSchema: z.object({
-				question: z.enum(Object.keys(COMPARISONS) as [string, ...string[]]),
-			}),
-			outputSchema: z.object({
-				question: z.string(),
-				flatResult: z.number().nullable(),
-				normalizedResult: z.number().nullable(),
-				differs: z.boolean(),
-			}),
-			annotations: { readOnlyHint: true, openWorldHint: false },
-		},
-		async ({ question }) => {
-			const pool = getPool(env);
-			const { flatSql, normalizedSql } = COMPARISONS[question as keyof typeof COMPARISONS];
-			// staging.flat_sales predates multi-tenancy and has no org_id or policy.
-			const flatRes = await pool.query(flatSql);
-			const normalizedRes = await forTenant(pool, identity.tenant, (client) =>
-				client.query(normalizedSql, [identity.tenant]));
-			const flatResult = flatRes.rows[0]?.value == null ? null : Number(flatRes.rows[0].value);
-			const normalizedResult = normalizedRes.rows[0]?.value == null ? null : Number(normalizedRes.rows[0].value);
-			const differs = flatResult !== normalizedResult;
-			return {
-				content: [{
-					type: "text",
-					text: `${question}: flat table says ${flatResult}, normalized tables say ${normalizedResult}.` +
-						(differs
-							? " They differ — the flat table's 1NF-violation rows (1028/1029) are counted there but excluded from the normalized design."
-							: " They match."),
-				}],
-				structuredContent: { question, flatResult, normalizedResult, differs },
 			};
 		},
 	);
@@ -334,7 +557,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ dateFrom, dateTo, customerId, productId, limit, cursor }) => {
-			const pool = getPool(env);
+			const pool = await getPoolForOrg(env, identity.tenant);
 
 			// Decode the opaque cursor back into the (order_date, order_id) pair
 			// it encodes. No cursor on the first call.
@@ -435,7 +658,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			annotations: { readOnlyHint: true, openWorldHint: false },
 		},
 		async ({ groupBy }) => {
-			const pool = getPool(env);
+			const pool = await getPoolForOrg(env, identity.tenant);
 
 			// Each business question names its columns differently, so map each
 			// one onto the same { label, total } shape the output schema promises.
@@ -480,11 +703,8 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		},
 		async ({ customerId, items }) => {
-			const pool = getPool(env);
-			const client = await pool.connect();
-			try {
-				await client.query("BEGIN");
-				await client.query("SELECT set_config('app.tenant_id', $1, true)", [identity.tenant]);
+			const pool = await getPoolForOrg(env, identity.tenant);
+			const outcome = await forTenant(pool, identity.tenant, async (client) => {
 				// Same "not found" wording whether the row is missing or belongs
 				// to another company (lesson 19.10) — neither case tells the
 				// caller which it was.
@@ -493,8 +713,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 					[identity.tenant, customerId],
 				);
 				if (customerCheck.rowCount === 0) {
-					await client.query("ROLLBACK");
-					return { isError: true, content: [{ type: "text", text: `Customer ${customerId} was not found.` }] };
+					return { kind: "customer_not_found" as const };
 				}
 
 				// Look up every product's CURRENT price in one query, scoped to
@@ -508,11 +727,7 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 				const priceByProductId = new Map(productRows.rows.map((r) => [r.product_id, r.price]));
 				const missing = productIds.filter((id) => !priceByProductId.has(id));
 				if (missing.length > 0) {
-					await client.query("ROLLBACK");
-					return {
-						isError: true,
-						content: [{ type: "text", text: `Product(s) ${missing.join(", ")} were not found.` }],
-					};
+					return { kind: "products_not_found" as const, missing };
 				}
 
 				const orderResult = await client.query<{ order_id: string; order_date: string }>(
@@ -532,21 +747,70 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 					total += price * item.quantity;
 				}
 
-				await client.query("COMMIT");
-				return {
-					content: [{ type: "text", text: `Created order ${orderId} (${orderDate}) for ${total.toFixed(2)}.` }],
-					structuredContent: { orderId, orderDate, total },
-				};
-			} catch (err) {
-				await client.query("ROLLBACK").catch(() => {});
-				throw err;
-			} finally {
-				client.release();
+				return { kind: "created" as const, orderId, orderDate, total };
+			});
+
+			if (outcome.kind === "customer_not_found") {
+				return { isError: true, content: [{ type: "text", text: `Customer ${customerId} was not found.` }] };
 			}
+			if (outcome.kind === "products_not_found") {
+				return {
+					isError: true,
+					content: [{ type: "text", text: `Product(s) ${outcome.missing.join(", ")} were not found.` }],
+				};
+			}
+			return {
+				content: [{ type: "text", text: `Created order ${outcome.orderId} (${outcome.orderDate}) for ${outcome.total.toFixed(2)}.` }],
+				structuredContent: { orderId: outcome.orderId, orderDate: outcome.orderDate, total: outcome.total },
+			};
 		},
 	);
 
 	return server;
+}
+
+/**
+ * Prompt 5, task 6: the only proof this really is the invited person — the
+ * server sends no email, so there is no link that only they could have
+ * received. A verified sign-in with the exact invited address is the whole
+ * security model here (documented as a limitation in TENANCY.md).
+ */
+async function acceptInvitation(workerEnv: Env, request: Request, invitationId: string): Promise<Response> {
+	const auth = createAuth(workerEnv, request);
+	const session = await auth.api.getSession({ headers: request.headers });
+	if (!session?.user) {
+		return Response.json({ message: "Sign in first." }, { status: 401 });
+	}
+
+	const invitation = await workerEnv.AUTH_DB.prepare(
+		"SELECT organizationId, email, role, status, expiresAt FROM invitation WHERE id = ?",
+	)
+		.bind(invitationId)
+		.first<{ organizationId: string; email: string; role: string | null; status: string; expiresAt: string }>();
+
+	if (!invitation || invitation.status !== "pending" || new Date(invitation.expiresAt) < new Date()) {
+		return Response.json({ message: "This invitation is no longer valid." }, { status: 404 });
+	}
+
+	if (!session.user.emailVerified || session.user.email.toLowerCase() !== invitation.email.toLowerCase()) {
+		return Response.json(
+			{ message: `Sign in with a verified ${invitation.email} account to accept this invitation.` },
+			{ status: 403 },
+		);
+	}
+
+	const organization = await workerEnv.AUTH_DB.prepare("SELECT name FROM organization WHERE id = ?")
+		.bind(invitation.organizationId)
+		.first<{ name: string }>();
+
+	await workerEnv.AUTH_DB.batch([
+		workerEnv.AUTH_DB.prepare(
+			"INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)",
+		).bind(crypto.randomUUID(), invitation.organizationId, session.user.id, invitation.role ?? "member", new Date().toISOString()),
+		workerEnv.AUTH_DB.prepare("UPDATE invitation SET status = 'accepted' WHERE id = ?").bind(invitationId),
+	]);
+
+	return Response.json({ organizationName: organization?.name ?? "the company", role: invitation.role ?? "member" });
 }
 
 const handler = createMcpHandler(buildServer, { route: "/mcp" });
@@ -558,6 +822,12 @@ export default {
 		// Our own loginPage/consentPage (src/auth.ts), served as plain pages.
 		if (url.pathname === "/sign-in") return signInPage();
 		if (url.pathname === "/consent") return consentPage();
+
+		const invitationPageMatch = url.pathname.match(/^\/invitations\/([^/]+)$/);
+		if (invitationPageMatch && request.method === "GET") return acceptInvitationPage(invitationPageMatch[1]);
+
+		const invitationAcceptMatch = url.pathname.match(/^\/invitations\/([^/]+)\/accept$/);
+		if (invitationAcceptMatch && request.method === "POST") return acceptInvitation(workerEnv, request, invitationAcceptMatch[1]);
 
 		// Better Auth serves its own sign-in/sign-up/session endpoints under
 		// /api/auth, and its OAuth discovery documents under /.well-known —

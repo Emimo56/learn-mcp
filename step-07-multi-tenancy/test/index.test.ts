@@ -3,6 +3,7 @@ import { env } from "cloudflare:test";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport, type McpRequestContext } from "@modelcontextprotocol/server";
 import { buildServer } from "../src/index";
+import { resolveTenant } from "../src/tenant";
 // Every migration file's SQL, inlined at build time, so the one test below
 // that queries `member`/`user` directly can have those tables — the test's
 // own D1 is fresh and schema-less on every Vitest run, unlike the persisted
@@ -81,5 +82,62 @@ describe("tenant isolation (Prompt 6)", () => {  //from step -04
 		const memberResult = await memberClient.callTool({ name: "list_company_members", arguments: {} });
 		expect(memberResult.isError).toBe(true);
 		expect((memberResult.content as Array<{ text: string }>)[0].text).toContain("Only an admin");
+	});
+});
+
+
+describe("remove_member (Prompt 5, task 7)", () => {
+	it("lets an admin remove a member, who is re-checked out on their very next call", async () => {
+		const owner = { userId: "user-remove-owner", tenant: "org-remove-test", role: "owner" };
+		const target = { userId: "user-remove-target", tenant: owner.tenant, role: "member" };
+
+		await env.AUTH_DB.batch([
+			env.AUTH_DB.prepare('insert into "user" (id, name, email, emailVerified, createdAt, updatedAt) values (?,?,?,?,?,?)')
+				.bind(owner.userId, "Owner", "owner-remove@acme.test", 1, new Date().toISOString(), new Date().toISOString()),
+			env.AUTH_DB.prepare('insert into "user" (id, name, email, emailVerified, createdAt, updatedAt) values (?,?,?,?,?,?)')
+				.bind(target.userId, "Target", "target-remove@acme.test", 1, new Date().toISOString(), new Date().toISOString()),
+			env.AUTH_DB.prepare('insert into "organization" (id, name, slug, createdAt) values (?,?,?,?)')
+				.bind(owner.tenant, "Remove Test Co", "remove-test-co", new Date().toISOString()),
+			env.AUTH_DB.prepare('insert into "member" (id, organizationId, userId, role, createdAt) values (?,?,?,?,?)')
+				.bind("member-remove-owner", owner.tenant, owner.userId, "owner", new Date().toISOString()),
+			env.AUTH_DB.prepare('insert into "member" (id, organizationId, userId, role, createdAt) values (?,?,?,?,?)')
+				.bind("member-remove-target", target.tenant, target.userId, "member", new Date().toISOString()),
+		]);
+
+		let tenantContext = await resolveTenant(env.AUTH_DB, { userId: target.userId, orgId: target.tenant });
+		expect(tenantContext).not.toBeNull();
+
+		const ownerClient = await connectAsIdentity(owner);
+		const result = await ownerClient.callTool({ name: "remove_member", arguments: { email: "target-remove@acme.test" } });
+		expect(result.isError).toBeFalsy();
+
+		tenantContext = await resolveTenant(env.AUTH_DB, { userId: target.userId, orgId: target.tenant });
+		expect(tenantContext).toBeNull();
+	});
+
+	it("blocks a plain member from removing anyone", async () => {
+		const memberClient = await connectAsIdentity({ userId: "user-remove-blocked", tenant: "org-acme", role: "member" });
+		const result = await memberClient.callTool({ name: "remove_member", arguments: { email: "anyone@acme.test" } });
+		expect(result.isError).toBe(true);
+		expect((result.content as Array<{ text: string }>)[0].text).toContain("Only an admin");
+	});
+});
+
+
+describe("update_company_settings (Prompt 5, task 4)", () => {
+	it("blocks a plain member from updating settings", async () => {
+		const memberClient = await connectAsIdentity({ userId: "user-settings-blocked", tenant: "org-acme", role: "member" });
+		const result = await memberClient.callTool({ name: "update_company_settings", arguments: { currency: "EUR" } });
+		expect(result.isError).toBe(true);
+		expect((result.content as Array<{ text: string }>)[0].text).toContain("Only an admin");
+	});
+});
+
+describe("invite_member (Prompt 5, task 5)", () => {
+	it("blocks a plain member from inviting anyone", async () => {
+		const memberClient = await connectAsIdentity({ userId: "user-invite-blocked", tenant: "org-acme", role: "member" });
+		const result = await memberClient.callTool({ name: "invite_member", arguments: { email: "someone@acme.test", role: "member" } });
+		expect(result.isError).toBe(true);
+		expect((result.content as Array<{ text: string }>)[0].text).toContain("Only an admin");
 	});
 });

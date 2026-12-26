@@ -54,3 +54,32 @@ Checked directly against `src/index.ts` (7 registered tools; no resources, promp
 6. **Testing:** extend the existing cross-tenant suite (`test/tenant-isolation.test.ts`, already passing against both `org-acme-matrix` and `org-beta-matrix`) into the fuller "data matrix" lesson 19.12 describes — every tool × every role × both tenants, with deliberately planted bugs removed afterward, so the test suite proves it *can* fail before trusting that it doesn't.
 
 No code changes were made in this prompt — this is the plan prompt 3 onward will implement.
+
+## 5. Invitations: no email is sent
+
+`invite_member` writes a pending `invitation` row (prompt 5, task 5). This server **never sends that invitation by email** — the admin who called the tool has to share the link (`/invitations/<id>`) with the invitee themselves.
+
+Because no email is sent, there is no secret link that only the real invitee could have received — the `invitation` id alone proves nothing. So `POST /invitations/:id/accept` (`src/index.ts`) enforces the real boundary itself: it only turns an invitation into membership for a user who is **signed in** and whose **verified** email **exactly matches** the invited address. Anyone else gets a 403, whether or not they know the invitation id.
+
+## 6. Prompt 7: "resource and prompt" isolation doesn't apply yet
+
+Prompt 7 asks for isolation tests across "every tool, resource and prompt." Checked against the actual code: `src/index.ts` has no `registerResource` or `registerPrompt` call anywhere — every piece of data this server exposes goes through a tool. The running example's early "notes" resources (steps 2–4) were dropped once the sales data moved to Neon in step 5, and no resource or prompt was ever reintroduced.
+
+So this isn't a gap in the test suite — there is nothing of that kind to test. `test/tenancy/` only has tools to attack through, and that's a complete picture of this server's current surface, not a partial one.
+
+## 7. Prompt 7: results
+
+Six attack angles, each as its own file under `test/tenancy/`, plus the shared `fixtures.ts` they all import:
+
+| # | File | Attack | Result |
+| --- | --- | --- | --- |
+| 1 | `fixtures.ts` | (setup) seeded `org-acme-enterprise` with real sample data so there was something for the dedicated tier to attack | — |
+| 2 | `cross-tier.test.ts` | `list_orders`/`create_order` across the shared/dedicated boundary, both directions | blocked both ways |
+| 3 | `forged-cursor.test.ts` | a `list_orders` pagination cursor built from another company's real order | accepted, never leaks that order |
+| 4 | `kv-settings-cache.test.ts` | reading another company's cached `get_company_settings` value | can't be reached — the KV key comes only from verified identity, never tool input |
+| 5 | `unscoped-query.test.ts` | a raw `SELECT` with no `org_id` filter at all | RLS alone still scopes it correctly |
+| 6 | `dedicated-membership.test.ts` | never a member / removed, for the dedicated tier | both blocked, same as the shared tier already proven in Prompts 3 and 5 |
+
+Every attempt failed, across both tiers, and the suite runs with `npm test` alongside the rest of the server's tests.
+
+**One pre-existing, unrelated bug surfaced while verifying this prompt, and fixed alongside it:** `test/tenant-isolation.test.ts`'s "a new order created by one company is invisible to another" (Prompt 3) never cleaned up the order it created, so every test run had left one more permanent row in Neon — acme's first customer had accumulated 58 orders, past `list_orders`'s page cap of 50, so the test's `before + 1` assertion could never pass again through that capped count. Fixed by counting directly against the database (`COUNT(*) FROM orders WHERE customer_id = ...`) instead of through the capped tool, checking isolation by confirming the new order's id never appears in beta's own `list_orders` call, and deleting the order the test creates afterward so the count stops growing on every future run. Not a tenancy leak — just a test that could no longer see past its own page size.
