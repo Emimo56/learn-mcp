@@ -1,0 +1,61 @@
+<svg width="680" height="340" viewBox="0 0 680 340" xmlns="http://www.w3.org/2000/svg" role="img" font-family="sans-serif">
+<title>How step-07's local config files connect the Worker to Neon through Hyperdrive</title>
+<desc>A chain of five boxes. At top, local config files feed into cloudflare.config.ts. Below that, the Worker calls Hyperdrive, which pools and forwards the connection to the Neon database.</desc>
+
+<defs>
+  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+  </marker>
+</defs>
+
+<style>
+  .node rect { fill: #f5f5f5; stroke: #999; }
+  .node.c-gray rect { fill: #eceff1; stroke: #90a4ae; }
+  .node.c-purple rect { fill: #ede7f6; stroke: #7e57c2; }
+  .node.c-teal rect { fill: #e0f2f1; stroke: #26a69a; }
+  .node.c-coral rect { fill: #fbe9e7; stroke: #ff7043; }
+  .th { font-size: 14px; font-weight: 600; fill: #222; }
+  .ts { font-size: 11px; fill: #555; }
+  .arr { stroke: #555; stroke-width: 1.5; }
+</style>
+
+<rect x="0" y="0" width="680" height="340" fill="white"/>
+
+<g class="node c-gray">
+  <rect x="245" y="30" width="220" height="56" rx="8" stroke-width="0.5"/>
+  <text class="th" x="355" y="48" text-anchor="middle" dominant-baseline="central">.dev.vars / .env.local</text>
+  <text class="ts" x="355" y="68" text-anchor="middle" dominant-baseline="central">local only, git-ignored</text>
+</g>
+
+<line x1="355" y1="86" x2="355" y2="130" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-gray">
+  <rect x="245" y="130" width="220" height="56" rx="8" stroke-width="0.5"/>
+  <text class="th" x="355" y="148" text-anchor="middle" dominant-baseline="central">cloudflare.config.ts</text>
+  <text class="ts" x="355" y="168" text-anchor="middle" dominant-baseline="central">binds the Hyperdrive id</text>
+</g>
+
+<line x1="355" y1="186" x2="355" y2="230" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-purple">
+  <rect x="40" y="230" width="170" height="56" rx="8" stroke-width="0.5"/>
+  <text class="th" x="125" y="248" text-anchor="middle" dominant-baseline="central">Worker</text>
+  <text class="ts" x="125" y="268" text-anchor="middle" dominant-baseline="central">learn-mcp-step-07</text>
+</g>
+
+<line x1="210" y1="258" x2="258" y2="258" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-teal">
+  <rect x="260" y="230" width="190" height="56" rx="8" stroke-width="0.5"/>
+  <text class="th" x="355" y="248" text-anchor="middle" dominant-baseline="central">Hyperdrive</text>
+  <text class="ts" x="355" y="268" text-anchor="middle" dominant-baseline="central">pooling, caching off</text>
+</g>
+
+<line x1="450" y1="258" x2="488" y2="258" class="arr" marker-end="url(#arrow)"/>
+
+<g class="node c-coral">
+  <rect x="490" y="230" width="150" height="56" rx="8" stroke-width="0.5"/>
+  <text class="th" x="565" y="248" text-anchor="middle" dominant-baseline="central">Neon</text>
+  <text class="ts" x="565" y="268" text-anchor="middle" dominant-baseline="central">step-07 branch</text>
+</g>
+</svg>
