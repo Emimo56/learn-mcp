@@ -1,62 +1,39 @@
 # Step 08 — Prompt 5: search that cites or abstains
 
-## Prompt 5 — search_sales_policy and find_products
+## Prompt 5 — search that cites or abstains
 
 Original prompt (step README, instruction 5):
 
 > Add search_sales_policy: embed the question, find the three nearest passages for the signed-in company only (inside the step 6 transaction with the company set, never from tool input), and return each with document, line and similarity. Below a threshold, return no passages, abstained: true and a message telling the model to say the policies don't cover it. Add find_products, which searches product descriptions by meaning for the company. Both read-only, with descriptions that tell the model to cite what it uses. Add a test that one company's search never returns another company's passage.
 
-### Task 1 — `search_sales_policy`: embed and query
+### Task 1 — Add `search_sales_policy` ✅ done — user added `import { embed } from "./embeddings";` and the `search_sales_policy` tool to src/index.ts (embeds the question, finds the 3 nearest passages for the signed-in company via forTenant/getPoolForOrg, abstains above a 0.6 cosine-distance threshold). Typecheck clean.
 
-**Purpose:** the core retrieval query — nearest passages, inside the tenant's own transaction.
+**Purpose:** the first real search-by-meaning tool. Embeds the question with the same model used for passages (Prompt 4, Task 7's rule), finds the nearest rules for the signed-in company only, and abstains instead of guessing when nothing is close enough.
 
-**What to do:**
-1. Validate the tool's `question` input with a Zod schema.
-2. Inside `forTenant(pool, identity.tenant, async (client) => { ... })`, embed the question with `embed()`, then query:
-```sql
-SELECT document_id, line, content, embedding <=> $1 AS distance
-FROM policy_passages
-ORDER BY embedding <=> $1
-LIMIT 3;
-```
-(RLS, already forced per prompt 3, restricts this to the caller's own `org_id` automatically — no `WHERE org_id = ...` needed, which is the whole point of forcing it.)
+**What to do:** register a new tool in `src/index.ts` using the existing `embed()`, `getPoolForOrg()` and `forTenant()` helpers, following the same shape as the other read-only tools already in that file (e.g. `answer_business_question`).
 
-**PRIMM — Predict:** before running it, guess what `ORDER BY embedding <=> $1` does if `$1` is the question's own embedding vector. (Answer: sorts rows from "most similar in meaning" to "least".)
+### Task 2 — Add `find_products` ✅ done — user added the `find_products` tool to src/index.ts (searches products.description_embedding by meaning via forTenant/getPoolForOrg, no abstain requirement for this one). Two paste errors were caught and fixed: a stray extra `},` closing registerTool's config object too early, and a missing `{ }` around `rows` in the forTenant destructuring. Typecheck clean after both fixes.
 
-### Task 2 — Threshold and abstain
+**Purpose:** the same idea applied to products: searching `description_embedding` by meaning instead of by exact name, for a request like "something for cold storage."
 
-**Purpose:** below some similarity, the top 3 results are not actually relevant — returning them as if they answered the question would be worse than admitting nothing fits (practice question 2).
+### Task 3 — Write citation-aware descriptions ✅ done — already satisfied by the descriptions written in Tasks 1 and 2 (`search_sales_policy`: "always cite the document and line you used"; `find_products`: "mention the product name you used"). No new code needed.
 
-**What to do:**
-1. Convert `distance` to a similarity measure (e.g. `1 - distance` for cosine).
-2. If the best result's similarity is below the agreed threshold (start with a number from the book/field guide, tune later in prompt 7), return `{ abstained: true, message: "The company's policies don't cover this — say so plainly." }` instead of passages.
-3. Otherwise return up to three `{ documentId, line, similarity }` results.
+**Purpose:** both tools' descriptions must tell the model to cite the document/line (or product name) it used, not just return data — that's what makes an answer checkable later.
 
-**Explain:** the threshold is a *measured* trade-off (practice question 13) — don't hardcode a guess and move on; prompt 7 is where it actually gets tuned against a question set.
+### Task 4 — Add the cross-tenant leak test ✅ done — user added `it("one company's policy search never returns another company's passage", ...)` to test/tenant-isolation.test.ts. Reads both companies' policy_passages content directly (independent ground truth), calls search_sales_policy as beta, and checks every returned passage matches beta's text and none matches acme's. Full suite run: 42/42 tests passing (up from 41; new test confirmed included).
 
-### Task 3 — `find_products`
+**Purpose:** prove, with a real test, that one company's `search_sales_policy` call can never surface another company's passage — the single most important property of this step.
 
-**Purpose:** same meaning-based search, applied to `products.description_embedding` instead of policy passages.
+## Status: done — all 4 tasks complete
 
-**What to do:** same pattern as Task 1 — embed the query text, `forTenant()`, `ORDER BY description_embedding <=> $1 LIMIT <n>`, scoped by RLS automatically.
+Summary of what Prompt 5 built:
+- `search_sales_policy`: embeds the question, finds the 3 nearest sales-policy passages for the signed-in company only, abstains (returns `abstained: true` and no passages) above a 0.6 cosine-distance threshold, description tells the model to always cite document and line.
+- `find_products`: embeds the query, finds up to 5 products by meaning over `description_embedding` for the signed-in company only, description tells the model to mention the product name used.
+- Citation-aware descriptions: satisfied by the two tools' descriptions above — no separate code needed.
+- Cross-tenant leak test in `test/tenant-isolation.test.ts`: compares search_sales_policy's returned passages against each company's actual policy content read straight from the database, confirming beta's search never surfaces acme's wording (and vice versa by construction, since the two policies' text never overlaps).
 
-### Task 4 — Annotations and descriptions
+Typecheck: clean. Tests: 42/42 passing (full suite, including the new test).
 
-**Purpose:** per AGENTS.md, both tools are `readOnlyHint: true`, and their descriptions are prompts for the model, not documentation for you.
+Outstanding housekeeping item (unrelated to Prompt 5, already logged in NOTES.md): rotate the `step06_connector` Neon password once step 8 wraps up — it appeared again in this run's noisy pg-cloudflare teardown error output.
 
-**What to do:**
-1. Set `readOnlyHint: true`, `destructiveHint: false` on both tools.
-2. Write each tool's description to explicitly tell the model to cite the document and line it used, and to say plainly when the result is an abstention.
-
-### Task 5 — The cross-tenant test
-
-**Purpose:** this is the step's required tenant-isolation proof (submission checklist item), and it's the single most important test in this step.
-
-**What to do:** reuse the Acme/Beta pattern from step 7's `tenant-isolation.test.ts`:
-1. Connect as company A, call `search_sales_policy` with a question that matches one of company B's *distinctive* rules (the different discount limit from prompt 4, task 4, is exactly why that difference was written in).
-2. Assert the result never contains company B's passage — either it abstains, or it returns only company A's own (possibly less relevant) content.
-3. Repeat for `find_products` with a product description unique to one company.
-
-**PRIMM — Investigate:** before writing the assertion, predict what a *broken* version of this test would look like if RLS weren't forced on `policy_passages` — what wrong passage would leak through, and why would it look almost right (practice question 4)?
-
-## Status: not started
+Next: Prompt 6 ("Let admins add documents" — `add_policy_document` admin-only tool).

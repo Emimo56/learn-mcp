@@ -7,6 +7,7 @@ import { z } from "zod";
 import { createAuth } from "./auth";
 import { consentPage, signInPage, acceptInvitationPage } from "./pages";
 import { forTenant, resolveTenant, getPoolForOrg, tenantKey } from "./tenant";
+import { embed, splitIntoPassages, ABSTAIN_THRESHOLD   } from "./embeddings";
 
 /** The signed-in caller's identity, as Prompt 5's /mcp route verified it. */
 interface Identity {
@@ -765,7 +766,231 @@ export function buildServer(ctx: McpRequestContext): McpServer {
 			};
 		},
 	);
+    server.registerTool(
+	"search_sales_policy",
+	{
+		title: "Search the sales policy",
+		description:
+			"Search your company's sales policy by meaning, for a question like " +
+			'"can I give a 15% discount to a new customer?" Returns up to three passages, ' +
+			"each with its document, line number and similarity — always cite the document and line you used. " +
+			"If nothing is close enough, returns abstained: true: say the policies don't cover this instead of guessing.",
+        inputSchema: z.object({
+			question: z.string().min(1).max(500),
+		}),
+		outputSchema: z.object({
+			abstained: z.boolean(),
+			message: z.string().optional(),
+			passages: z.array(z.object({
+				document: z.string(),
+				line: z.number(),
+				content: z.string(),
+				similarity: z.number(),
+			})),
+		}),
+		annotations: { readOnlyHint: true, openWorldHint: false 
+		},
+	},
+	async ({ question }) => {
+		const vector = await embed(env, question);
+		const pool = await getPoolForOrg(env, identity.tenant);
+		
+			const { rows } = await forTenant(pool, identity.tenant, (client) =>
+			client.query(
+				`SELECT document_id, line, content, embedding <=> $2::vector AS distance
+					FROM policy_passages
+					WHERE org_id = $1
+					ORDER BY distance ASC
+					LIMIT 3`,
+				[identity.tenant, JSON.stringify(vector)],
+			));
+		const best = rows[0];
+		if (!best || Number(best.distance) > ABSTAIN_THRESHOLD) {
+			return {
+				content: [{ type: "text", text: "The policies don't cover this — say so rather than guessing." }],
+				structuredContent: {
+					abstained: true,
+					message: "The policies don't cover this question.",
+					passages: [],
+				},
+			};
+		}
 
+	const passages = rows.map((r) => ({
+			document: String(r.document_id),
+			line: Number(r.line),
+			content: String(r.content),
+			similarity: 1 - Number(r.distance),
+		}));
+
+		return {
+			content: [{
+				type: "text",
+				text: `${passages.length} passage(s) found — cite the document and line you use:\n${passages
+					.map((p) => `- ${p.document}:${p.line} (similarity ${p.similarity.toFixed(2)}): ${p.content}`)
+					.join("\n")}`,
+			}],
+			structuredContent: { abstained: false, passages },
+		};
+	},
+    );
+    server.registerTool(
+	"find_products",
+	{
+		title: "Find products by description",
+		description:
+			"Search your company's products by meaning, using their description, for a request like " +
+			'"something for cold storage." Returns up to five products with their name, price and ' +
+			"how closely each matches — mention the product name you used.",
+		inputSchema: z.object({
+			query: z.string().min(1).max(500),
+		}),
+		outputSchema: z.object({
+			products: z.array(z.object({
+				productId: z.string(),
+				name: z.string(),
+				description: z.string(),
+				price: z.number(),
+				similarity: z.number(),
+			})),
+		}),
+		annotations: { readOnlyHint: true, openWorldHint: false },
+	},
+	async ({ query }) => {
+		// Extract a product code and look it up exactly first — the question
+		// set showed semantic search never finds these (SKU-4471-B isn't
+		// "close in meaning" to anything), and full-text search on the whole
+		// sentence fails too (plainto_tsquery ANDs every word, and words like
+		// "do"/"have"/"in" never appear in a product's name or sku).
+		const codeMatch = query.match(/SKU-\d{3,5}-[A-Z]/i);
+		if (codeMatch) {
+			const code = codeMatch[0].toUpperCase();
+			const exactPool = await getPoolForOrg(env, identity.tenant);
+			const { rows: exactRows } = await forTenant(exactPool, identity.tenant, (client) =>
+				client.query(
+					`SELECT product_id, name, description, price FROM products WHERE org_id = $1 AND sku = $2`,
+					[identity.tenant, code],
+				));
+			if (exactRows.length > 0) {
+				const r = exactRows[0];
+				const product = {
+					productId: String(r.product_id), name: String(r.name), description: String(r.description),
+					price: Number(r.price), similarity: 1,
+				};
+				return {
+					content: [{ type: "text", text: `Found by product code ${code} — mention the name you used:\n- ${product.name} ($${product.price}): ${product.description}` }],
+					structuredContent: { products: [product] },
+				};
+			}
+		}
+
+		const vector = await embed(env, query);
+		const pool = await getPoolForOrg(env, identity.tenant);
+
+		const { rows } = await forTenant(pool, identity.tenant, (client) =>
+			client.query(
+				`SELECT product_id, name, description, price, description_embedding <=> $2::vector AS distance
+					FROM products
+					WHERE org_id = $1 AND description_embedding IS NOT NULL
+					ORDER BY distance ASC
+					LIMIT 5`,
+				[identity.tenant, JSON.stringify(vector)],
+			));
+
+		const products = rows.map((r) => ({
+			productId: String(r.product_id),
+			name: String(r.name),
+			description: String(r.description),
+			price: Number(r.price),
+			similarity: 1 - Number(r.distance),
+		}));
+      return {
+			content: [{
+				type: "text",
+				text: products.length
+					? `${products.length} product(s) found — mention the name you used:\n${products
+						.map((p) => `- ${p.name} ($${p.price}): ${p.description} (similarity ${p.similarity.toFixed(2)})`)
+						.join("\n")}`
+					: "No matching products found.",
+			}],
+			structuredContent: { products },
+		};
+	},
+    );
+	const MAX_DOCUMENT_LENGTH = 20_000; // characters — generous for a short policy, cheap to embed, hard to abuse
+
+server.registerTool(
+	"add_policy_document",
+	{
+		title: "Add or replace a policy document",
+		description:
+			"Replace your company's policy document with a new version. Splits the text into one passage " +
+			"per numbered rule (lines starting \"1.\", \"2.\", …), embeds each passage, and swaps in the new " +
+			"version in one transaction — the old version disappears only once the new one is fully loaded. " +
+			"Admins only.",
+		inputSchema: z.object({
+			documentId: z.string().min(1).max(100),
+			title: z.string().min(1).max(200),
+			content: z.string().min(1).max(MAX_DOCUMENT_LENGTH),
+		}),
+		outputSchema: z.object({
+			documentId: z.string(),
+			version: z.number(),
+			passageCount: z.number(),
+		}),
+		annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+	},
+	async ({ documentId, title, content }) => {
+		if (identity.role !== "admin" && identity.role !== "owner") {
+			return {
+				isError: true,
+				content: [{ type: "text", text: "Only an admin can add or replace a policy document." }],
+			};
+		}
+
+		const passages = splitIntoPassages(content).map((p) => ({ line: p.line, text: p.content }));
+
+		if (passages.length === 0) {
+			return {
+				isError: true,
+				content: [{ type: "text", text: "No numbered rules found. Write one rule per line, each starting \"1.\", \"2.\", and so on." }],
+			};
+		}
+
+		const pool = await getPoolForOrg(env, identity.tenant);
+		const version = await forTenant(pool, identity.tenant, async (client) => {
+			const upserted = await client.query<{ version: number }>(
+				`INSERT INTO policy_documents (org_id, document_id, version, title)
+					VALUES ($1, $2, 1, $3)
+					ON CONFLICT (org_id, document_id)
+					DO UPDATE SET version = policy_documents.version + 1, title = excluded.title
+					RETURNING version`,
+				[identity.tenant, documentId, title],
+			);
+
+			await client.query(
+				"DELETE FROM policy_passages WHERE org_id = $1 AND document_id = $2",
+				[identity.tenant, documentId],
+			);
+
+			for (const passage of passages) {
+				const vector = await embed(env, passage.text);
+				await client.query(
+					`INSERT INTO policy_passages (org_id, document_id, line, content, embedding)
+						VALUES ($1, $2, $3, $4, $5)`,
+					[identity.tenant, documentId, passage.line, passage.text, JSON.stringify(vector)],
+				);
+			}
+
+			return upserted.rows[0].version;
+		});
+
+		return {
+			content: [{ type: "text", text: `Replaced "${documentId}" with version ${version}: ${passages.length} passage(s) loaded.` }],
+			structuredContent: { documentId, version, passageCount: passages.length },
+		};
+	},
+);
 	return server;
 }
 

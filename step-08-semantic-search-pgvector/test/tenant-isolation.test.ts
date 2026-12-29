@@ -148,8 +148,41 @@ describe("tenant isolation data matrix", () => {
    		await pool.end().catch(() => {});
    	}
    });
-});
 
+ it("one company's policy search never returns another company's passage", async () => {
+	const pool = new Pool({ connectionString: env.HYPERDRIVE.connectionString });
+	try {
+		// acme and beta's policy wording differs (10% vs 20% discount cap), so
+		// comparing exact content is a reliable way to catch a cross-tenant leak.
+		const acmeContent = await forTenant(pool, acme.tenant, (client) =>
+			client.query("SELECT content FROM policy_passages WHERE org_id = $1", [acme.tenant]));
+		const betaContent = await forTenant(pool, beta.tenant, (client) =>
+			client.query("SELECT content FROM policy_passages WHERE org_id = $1", [beta.tenant]));
+		const acmeTexts = new Set(acmeContent.rows.map((r) => r.content));
+		const betaTexts = new Set(betaContent.rows.map((r) => r.content));
+
+		const betaClient = await connectAsIdentity(beta);
+		const result = await betaClient.callTool({
+			name: "search_sales_policy",
+			arguments: { question: "what is the maximum discount I can give?" },
+		});
+		expect(result.isError).toBeFalsy();
+
+		const passages = (result.structuredContent as { passages: Array<{ content: string }> }).passages;
+		for (const passage of passages) {
+			expect(acmeTexts.has(passage.content)).toBe(false);
+			expect(betaTexts.has(passage.content)).toBe(true);
+		}
+	} finally {
+		await pool.end().catch(() => {});
+	}
+});
+   
+});
+//Local (cf dev/tests): env.HYPERDRIVE.connectionString is a real connection string Cloudflare builds from the Hyperdrive local-dev simulation — read from CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE in .env.local, pointing straight at your real Neon branch over the network.
+//Remote (deployed): same property name, env.HYPERDRIVE.connectionString, but there it's a connection string to Cloudflare's actual Hyperdrive proxy (pooled, cached), which then forwards to Neon — your code never needs to know which case it's in.
+
+// Remote (deployed): same property name, env.HYPERDRIVE.connectionString, but there it's a connection string to Cloudflare's actual Hyperdrive proxy (pooled, cached), which then forwards to Neon — your code never needs to know which case it's in.
 
 // it("DEBUG: raw Hyperdrive connection", async () => {
 // 	const pool = new Pool({ connectionString: env.HYPERDRIVE.connectionString });

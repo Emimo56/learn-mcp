@@ -1,0 +1,1 @@
+CREATE INDEX ON policy_passages USING hnsw (embedding vector_cosine_ops);

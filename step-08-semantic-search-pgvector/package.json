@@ -10,8 +10,13 @@
     "typecheck": "cf workers types && tsc",
     "db:migrate": "tsx --env-file=.dev.vars scripts/migrate.ts",
     "db:migrate:all": "tsx --env-file=.dev.vars scripts/migrate-all-tenants.ts",
+    "embed": "tsx --env-file=.dev.vars scripts/embed-policies.ts",
+    "embed:products": "tsx --env-file=.dev.vars scripts/embed-products.ts",
     "seed:my-company": "tsx --env-file=.dev.vars scripts/seed-my-company.ts",
-    "check:query-filters": "tsx scripts/check-query-org-filter.ts"
+    "seed:test-company": "tsx --env-file=.dev.vars scripts/seed-test-company.ts",
+    "check:query-filters": "tsx scripts/check-query-org-filter.ts",
+    "eval:retrieval": "tsx --env-file=.dev.vars scripts/eval-retrieval.ts",
+    "eval:retrieval:ci": "tsx --env-file=.dev.vars scripts/eval-retrieval-ci.ts"
   },
   "dependencies": {
     "@better-auth/cimd": "^1.7.30",
