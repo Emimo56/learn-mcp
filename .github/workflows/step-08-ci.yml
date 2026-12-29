@@ -26,6 +26,9 @@ jobs:
       - run: npm run typecheck
 
       - run: npm test
+        env:
+          CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: ${{ secrets.STEP08_HYPERDRIVE_CONNECTION_STRING }}
+          CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE_ACME: ${{ secrets.STEP08_HYPERDRIVE_ENTERPRISE_ACME_CONNECTION_STRING }}
 
       - name: Retrieval eval (test embedder, must not regress)
         run: npm run eval:retrieval:ci
