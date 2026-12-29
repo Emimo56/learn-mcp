@@ -25,6 +25,9 @@ jobs:
 
       - run: npm run typecheck
 
+      - name: Write .dev.vars for secret-type bindings (CONNECTOR_DATABASE_URL)
+        run: echo "CONNECTOR_DATABASE_URL=${{ secrets.STEP08_HYPERDRIVE_CONNECTION_STRING }}" > .dev.vars
+
       - run: npm test
         env:
           CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: ${{ secrets.STEP08_HYPERDRIVE_CONNECTION_STRING }}
