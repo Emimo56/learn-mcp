@@ -1,0 +1,19 @@
+{
+  // Type-checks the widget React source (widgets/**/*.tsx) for the
+  // browser — the opposite environment from the Worker's own tsconfig.json.
+  // Needs "dom"/"dom.iterable" (document, window, etc.) which the Worker's
+  // tsconfig deliberately leaves out. Run via `npm run typecheck:widgets`.
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022", "dom", "dom.iterable"],
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "isolatedModules": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["vite/client"]
+  },
+  "include": ["widgets/**/*.tsx"]
+}

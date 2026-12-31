@@ -1,0 +1,21 @@
+{
+  // Type-checks the Worker's own code (src/, test/) for the Cloudflare
+  // Workers runtime — never the browser. No "dom" lib on purpose: Workers
+  // code must not accidentally use browser-only globals that don't exist
+  // there. Run via `npm run typecheck` (cf workers types && tsc).
+  // The widget source under widgets/ is checked separately, by
+  // tsconfig.widgets.json, which DOES have a dom lib.
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022"],
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "isolatedModules": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "types": ["node", "vite/client", "@cloudflare/vitest-plugin/types"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", ".cloudflare/types/**/*.d.ts"]
+}

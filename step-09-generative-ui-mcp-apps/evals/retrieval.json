@@ -1,0 +1,74 @@
+[
+	{
+		"company": "acme",
+		"orgId": "org-acme-matrix",
+		"question": "What's the biggest discount I can give without getting a manager's approval?",
+		"expected": { "documentId": "sales-policy", "line": 1 }
+	},
+	{
+		"company": "acme",
+		"orgId": "org-acme-matrix",
+		"question": "Can I give a brand-new customer a discount on their very first order?",
+		"expected": { "documentId": "sales-policy", "line": 2 }
+	},
+	{
+		"company": "acme",
+		"orgId": "org-acme-matrix",
+		"question": "If a customer opens an item and wants to return it, do they get their money back?",
+		"expected": { "documentId": "sales-policy", "line": 3 }
+	},
+	{
+		"company": "acme",
+		"orgId": "org-acme-matrix",
+		"question": "How many days does someone have to return something they never opened?",
+		"expected": { "documentId": "sales-policy", "line": 4 }
+	},
+	{
+		"company": "acme",
+		"orgId": "org-acme-matrix",
+		"question": "A customer wants to place a $7,000 order. What credit terms apply?",
+		"expected": { "documentId": "sales-policy", "line": 5 }
+	},
+	{
+		"company": "acme",
+		"orgId": "org-acme-matrix",
+		"question": "What's your policy on international shipping fees?",
+		"expected": "abstain"
+	},
+	{
+		"company": "beta",
+		"orgId": "org-beta-matrix",
+		"question": "What's the biggest discount I can give without getting a manager's approval?",
+		"expected": { "documentId": "sales-policy", "line": 1 }
+	},
+	{
+		"company": "beta",
+		"orgId": "org-beta-matrix",
+		"question": "Does a brand-new customer get any kind of welcome discount on their first order?",
+		"expected": { "documentId": "sales-policy", "line": 2 }
+	},
+	{
+		"company": "beta",
+		"orgId": "org-beta-matrix",
+		"question": "If a customer opens an item and wants to return it, do they get their money back?",
+		"expected": { "documentId": "sales-policy", "line": 3 }
+	},
+	{
+		"company": "beta",
+		"orgId": "org-beta-matrix",
+		"question": "How many days does someone have to return something they never opened?",
+		"expected": { "documentId": "sales-policy", "line": 4 }
+	},
+	{
+		"company": "beta",
+		"orgId": "org-beta-matrix",
+		"question": "A customer wants to place a $12,000 order. What credit terms apply?",
+		"expected": { "documentId": "sales-policy", "line": 5 }
+	},
+	{
+		"company": "beta",
+		"orgId": "org-beta-matrix",
+		"question": "Do you offer a loyalty rewards program for repeat customers?",
+		"expected": "abstain"
+	}
+]
